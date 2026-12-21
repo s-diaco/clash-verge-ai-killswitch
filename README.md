@@ -12,11 +12,11 @@ A cross-platform (**macOS + Ubuntu/Linux**) Global Extend Script (`Script.js`) f
 
 | App | macOS | Ubuntu / Linux |
 |---|---|---|
-| Claude Code CLI | `/Users/<user>/.local/share/claude/` & `claude` | `/home/<user>/.local/share/claude/` & `claude` |
-| Claude Desktop | `/Applications/Claude.app/` | `/opt/`, `/usr/share/`, `/usr/lib/`, AppImage `/tmp/.mount_*` |
-| Grok Build / Cursor | `/Applications/Cursor.app/` | `/opt/`, `/usr/share/`, `/usr/lib/`, `~/.local/share/cursor/`, AppImage |
-| Grok Bot | `/Applications/Grok Bot.app/` | `/opt/`, `/usr/share/`, `/usr/lib/`, AppImage |
-| Antigravity | `/Applications/Antigravity.app/` | `/opt/`, `/usr/share/`, `/usr/lib/`, AppImage |
+| Claude Code CLI | `~/.local/share/claude/` & `claude` | `~/.local/share/claude/` & `claude` |
+| Claude Desktop | `/Applications/Claude.app/`, `~/.local/share/claude-desktop/` | `/opt/`, `/usr/share/`, `/usr/lib/`, `~/.local/share/claude-desktop/`, AppImage `/tmp/.mount_*` |
+| Grok Build / Cursor (`cursor-agent`) | `/Applications/Cursor.app/`, `~/.local/share/cursor(-agent)/`, `~/.local/bin/cursor-agent` & `cursor-agent` | `/opt/`, `/usr/share/`, `/usr/lib/`, `~/.local/share/cursor(-agent)/`, `~/.local/bin/cursor-agent` & `cursor-agent`, AppImage |
+| Grok Bot | `/Applications/Grok Bot.app/`, `~/Applications/Grok*`, `~/.local/share/grok-bot/` | `/opt/`, `/usr/share/`, `/usr/lib/`, `~/.local/share/grok-bot/`, `~/Applications/Grok_Bot*`, AppImage |
+| Antigravity (`agy` CLI) | `/Applications/Antigravity.app/`, `~/.local/share/antigravity/`, `~/.local/bin/{antigravity,agy}` & `agy` | `/opt/`, `/usr/share/`, `/usr/lib/`, `~/.local/share/antigravity/`, `~/.local/bin/{antigravity,agy}` & `agy`, AppImage |
 
 ## Routing Priority
 
