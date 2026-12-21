@@ -21,7 +21,7 @@ function main(config, profileName) {
     "dns-hijack": ["any:53", "tcp://any:53"],
   });
 
-  // 3. Ensure leak-free fake-ip DNS for TUN mode
+  // 3. Ensure leak-free fake-ip DNS for TUN mode (and direct-nameserver for DIRECT traffic resilience)
   if (!config.dns || typeof config.dns !== "object" || config.dns.enable !== true) {
     config.dns = {
       enable: true,
@@ -33,9 +33,18 @@ function main(config, profileName) {
         "https://8.8.8.8/dns-query",
       ],
       "proxy-server-nameserver": ["1.1.1.1", "8.8.8.8"],
+      "direct-nameserver": ["1.1.1.1", "8.8.8.8"],
     };
-  } else if (!config.dns["enhanced-mode"]) {
-    config.dns["enhanced-mode"] = "fake-ip";
+  } else {
+    if (!config.dns["enhanced-mode"]) {
+      config.dns["enhanced-mode"] = "fake-ip";
+    }
+    if (
+      !Array.isArray(config.dns["direct-nameserver"]) ||
+      config.dns["direct-nameserver"].length === 0
+    ) {
+      config.dns["direct-nameserver"] = ["1.1.1.1", "8.8.8.8"];
+    }
   }
 
   // 4. Collect all valid outbound proxy names and proxy-provider names (never include DIRECT/REJECT)

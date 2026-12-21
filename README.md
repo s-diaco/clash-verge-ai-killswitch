@@ -5,7 +5,7 @@ A cross-platform (**macOS + Ubuntu/Linux**) Global Extend Script (`Script.js`) f
 - Forces selected AI apps & CLI tools through a dedicated **`AI-Tunnel`** proxy group with **no `DIRECT` option** (preventing accidental direct connections).
 - Routes Iranian domains, IPs, and ASNs **`DIRECT`** using [`Chocolate4U/Iran-clash-rules`](https://github.com/Chocolate4U/Iran-clash-rules) (`text` format, auto-refreshed daily).
 - Sends all other unmatched traffic to **`PROXY`** (`MATCH,PROXY` safety net).
-- Hardens TUN mode (`find-process-mode: strict`, `auto-route`, `strict-route`, `dns-hijack`) and configures leak-free `fake-ip` DNS when a profile does not already enable DNS.
+- Hardens TUN mode (`find-process-mode: strict`, `auto-route`, `strict-route`, `dns-hijack`), configures leak-free `fake-ip` DNS when a profile does not already enable DNS, and ensures `direct-nameserver` is set so `DIRECT` traffic keeps resolving even if a `PROXY` node goes down.
 - Filters out placeholder status/banner proxy entries (`127.0.0.1`, `1.1.1.1:50070`) from `AI-Tunnel` / `AI-Auto`.
 
 ## Target Apps Included
