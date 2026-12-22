@@ -1,6 +1,6 @@
 // Define main function (script entry)
 // Global Clash Verge Rev Extend Script (cross-platform: macOS + Linux/Ubuntu)
-// Features: Per-app AI kill switch (TUN mode) + direct routing for Iranian domains/IPs/ASNs
+// Features: Per-app AI kill switch (TUN mode) + direct routing for custom sites & Iranian domains/IPs/ASNs
 // Target apps: Claude Code CLI, Claude Desktop, Grok Build / Cursor (+ cursor-agent), Grok Bot, Antigravity (+ agy CLI)
 
 function main(config, profileName) {
@@ -150,11 +150,17 @@ function main(config, profileName) {
   });
 
   // 7. Prepend managed rules in strict priority order (idempotent)
+  // Custom sites routed DIRECT (each entry matches the domain and all subdomains)
+  const directDomains = [
+    "chess.com",
+    "chesscomfiles.com",
+  ];
+
   const managedRules = [
     // Keep loopback working for local IPC / MCP / Ollama
     "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
     "IP-CIDR6,::1/128,DIRECT,no-resolve",
-    // Force target AI apps & helpers exclusively through AI-Tunnel (macOS + Ubuntu/Linux, always BEFORE Iran DIRECT rules)
+    // Force target AI apps & helpers exclusively through AI-Tunnel (macOS + Ubuntu/Linux, always BEFORE DIRECT rules)
     "PROCESS-PATH-REGEX,^/(Users|home)/[^/]+/\\.local/share/claude/,AI-Tunnel",
     "PROCESS-NAME,claude,AI-Tunnel",
     "PROCESS-PATH-REGEX,(^/Applications/Claude\\.app/|^/(opt|usr/share|usr/lib)/[Cc]laude(-desktop)?/|^/(Users|home)/[^/]+/\\.local/share/[Cc]laude-desktop/|^/tmp/\\.mount_[Cc]laude[^/]*/),AI-Tunnel",
@@ -163,6 +169,8 @@ function main(config, profileName) {
     "PROCESS-PATH-REGEX,(^/Applications/Grok Bot\\.app/|^/(opt|usr/share|usr/lib)/[Gg]rok[-_ ]?[Bb]ot/|^/(Users|home)/[^/]+/(\\.local/share/[Gg]rok[-_ ]?[Bb]ot/|Applications/[Gg]rok[-_ ]?[Bb]ot)|^/tmp/\\.mount_[Gg]rok[^/]*/|^/tmp/\\.mount_[^/]+/.*[Gg]rok),AI-Tunnel",
     "PROCESS-PATH-REGEX,(^/Applications/Antigravity\\.app/|^/(opt|usr/share|usr/lib)/[Aa]ntigravity/|^/(Users|home)/[^/]+/\\.local/(share/[Aa]ntigravity/|bin/([Aa]ntigravity|agy)$)|^/tmp/\\.mount_[Aa]ntigravity[^/]*/),AI-Tunnel",
     "PROCESS-NAME,agy,AI-Tunnel",
+    // Direct routing for custom sites (before IP/ASN rule sets to avoid extra DNS lookups)
+    ...directDomains.map((domain) => `DOMAIN-SUFFIX,${domain},DIRECT`),
     // Direct routing for Iranian domains, IPs, and ASNs
     "RULE-SET,ir,DIRECT",
     "RULE-SET,ircidr,DIRECT",

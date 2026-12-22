@@ -3,6 +3,7 @@
 A cross-platform (**macOS + Ubuntu/Linux**) Global Extend Script (`Script.js`) for **Clash Verge Rev** (Mihomo Meta) that:
 
 - Forces selected AI apps & CLI tools through a dedicated **`AI-Tunnel`** proxy group with **no `DIRECT` option** (preventing accidental direct connections).
+- Routes custom direct sites (`chess.com`, `chesscomfiles.com`) **`DIRECT`**.
 - Routes Iranian domains, IPs, and ASNs **`DIRECT`** using [`Chocolate4U/Iran-clash-rules`](https://github.com/Chocolate4U/Iran-clash-rules) (`text` format, auto-refreshed daily).
 - Sends all other unmatched traffic to **`PROXY`** (`MATCH,PROXY` safety net).
 - Hardens TUN mode (`find-process-mode: strict`, `auto-route`, `strict-route`, `dns-hijack`), configures leak-free `fake-ip` DNS when a profile does not already enable DNS, and ensures `direct-nameserver` is set so `DIRECT` traffic keeps resolving even if a `PROXY` node goes down.
@@ -23,9 +24,10 @@ A cross-platform (**macOS + Ubuntu/Linux**) Global Extend Script (`Script.js`) f
 Rules are evaluated strictly top-to-bottom:
 
 1. **Loopback (`DIRECT`)** — `127.0.0.0/8` and `::1/128` (keeps local IPC, MCP servers, and Ollama working).
-2. **AI Apps (`AI-Tunnel`)** — Evaluated **before** Iran bypass rules so target apps can never fall through to `DIRECT`, even if an endpoint overlaps with an Iranian CDN or IP range.
-3. **Iranian Traffic (`DIRECT`)** — `RULE-SET,ir`, `RULE-SET,ircidr`, and `RULE-SET,irasn` from `Chocolate4U/Iran-clash-rules`.
-4. **Everything Else (`PROXY`)** — Remaining profile rules, ending with `MATCH,PROXY` if a `PROXY` group exists and no `MATCH` rule is present.
+2. **AI Apps (`AI-Tunnel`)** — Evaluated **before** direct bypass rules (custom direct sites or Iranian CDN/IP ranges) so target apps can never fall through to `DIRECT`.
+3. **Custom Direct Sites (`DIRECT`)** — `DOMAIN-SUFFIX` rules generated from `directDomains` in `Script.js` (currently `chess.com`, `chesscomfiles.com`), evaluated before IP/ASN rule sets so they short-circuit without extra DNS lookups.
+4. **Iranian Traffic (`DIRECT`)** — `RULE-SET,ir`, `RULE-SET,ircidr`, and `RULE-SET,irasn` from `Chocolate4U/Iran-clash-rules`.
+5. **Everything Else (`PROXY`)** — Remaining profile rules, ending with `MATCH,PROXY` if a `PROXY` group exists and no `MATCH` rule is present.
 
 ## Proxy Groups Explained
 
@@ -83,12 +85,13 @@ In **Clash Verge → Proxies** (with Mode set to **Rule**), you will see two ind
    - Switch `AI-Tunnel` back to **`AI-Auto`** or a working node.
    - Open an AI app and confirm its requests show **`AI-Tunnel`** in **Connections**.
 3. **Test split routing:**
+   - Open a custom direct site (e.g., `chess.com`) → confirm it shows **`DIRECT`** (`DomainSuffix chess.com`) in **Connections**.
    - Open an Iranian site (e.g., `digikala.com`) → confirm it shows **`DIRECT`** (`RuleSet ir` / `ircidr`) in **Connections**.
    - Open a non-Iranian IP check (`https://api.ipify.org`) → confirm it returns your proxy exit IP via **`PROXY`**.
 
 ## Adding or Removing Apps
 
-Edit the `managedRules` array inside `Script.js`. Keep all `AI-Tunnel` rules **above** `RULE-SET,ir,DIRECT`:
+Edit the `managedRules` array inside `Script.js`. Keep all `AI-Tunnel` rules **above** `directDomains` and `RULE-SET,ir,DIRECT`:
 
 ```js
 // Add a macOS + Linux app path rule (do not put commas inside the regex)
@@ -96,6 +99,18 @@ Edit the `managedRules` array inside `Script.js`. Keep all `AI-Tunnel` rules **a
 ```
 
 Avoid commas inside `PROCESS-PATH-REGEX` patterns because Mihomo splits rule fields on `,`.
+
+## Adding or Removing Direct Sites
+
+Edit the `directDomains` array inside `Script.js`. Each entry generates a `DOMAIN-SUFFIX,<domain>,DIRECT` rule (matching the domain and all its subdomains) placed below `AI-Tunnel` rules and above the Iran rule sets:
+
+```js
+const directDomains = [
+  "chess.com",
+  "chesscomfiles.com",
+  // "example.com",
+];
+```
 
 ---
 
