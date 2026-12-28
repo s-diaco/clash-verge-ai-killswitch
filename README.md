@@ -123,3 +123,205 @@ Because this setup relies on Clash Verge Rev's TUN interface alone:
 - If you **fully quit Clash Verge** or **`verge-mihomo` crashes** → macOS/Linux destroys the `utun` interface and traffic reverts to your default network interface until Clash Verge restarts.
 
 If you need protection that survives quitting or crashing Clash Verge, pair this with an OS firewall layer (e.g., static block rules in LuLu/Little Snitch on macOS, or `nftables`/`ufw` rules on Ubuntu).
+
+---
+
+## update-clash-profiles
+
+A small Python CLI for listing and updating **Clash Verge Rev** profiles from their subscription sources.
+
+It is designed for setups where several profiles live in Clash Verge's profile directory, including:
+
+- **Remote profiles** stored by Clash Verge from subscription URLs
+- **Local profiles** generated from raw V2Ray/URI subscriptions
+
+Instead of hardcoding one profile path, the script reads Clash Verge's `profiles.yaml`, lists only real profiles, and lets you choose which ones to refresh.
+
+### Features
+
+- Lists all Clash Verge profiles with their type, UID, filename, and source host.
+- Ignores enhancement templates (`Merge.yaml`, `Script.js`, rules/proxies/groups templates).
+- Updates profiles selectively:
+  - interactive multi-select
+  - non-interactive by number, UID, profile name, filename, or `all`
+- Refreshes:
+  - **local profiles** generated from a V2Ray subscription (marked with `# Generated from: <URL>` in the YAML header)
+  - **remote profiles** from their `url`/`home` entry in `profiles.yaml`
+- Converts URI subscriptions to Mihomo/Clash YAML:
+  - VLESS (TLS/Reality, WebSocket, gRPC, HTTP/2)
+  - Shadowsocks (`ss://`, including Shadowsocks-2022 and common plugins)
+  - WireGuard (`wireguard://`), preserving keys, PSK, address, MTU, keepalive, and DNS
+  - DNS entries (`dns://`) mapped into `dns.nameserver`
+- Keeps unsupported entries such as `ovpn://` as comments at the bottom of generated YAML.
+- Preserves the group name `PROXY` so profiles work with global rules ending in `MATCH,PROXY`.
+- Validates the new profile with `verge-mihomo -t` (or `mihomo -t`) before replacing the existing file.
+- Replaces files atomically and keeps timestamped backups.
+- Supports dry-run mode.
+
+### Requirements
+
+- Linux (tested with Clash Verge Rev 2.6.0 on Ubuntu/Linux)
+- Python 3
+- PyYAML (`python3-yaml` on Debian/Ubuntu)
+- Clash Verge Rev installed with a `verge-mihomo` or `mihomo` core available
+- `verge-mihomo` validation uses Clash Verge's app data directory for GeoIP/GeoSite data
+
+### Installation
+
+```bash
+mkdir -p ~/.local/bin
+cp update-clash-profiles ~/.local/bin/
+chmod +x ~/.local/bin/update-clash-profiles
+```
+
+Make sure `~/.local/bin` is in your `PATH`.
+
+### Usage
+
+#### Interactive mode
+
+```bash
+update-clash-profiles
+```
+
+The script lists profiles and prompts for one or more profile numbers:
+
+```text
+Clash Verge profiles:
+   1) hi52523686  [remote]
+      uid=RbGRFCltsImz  file=RbGRFCltsImz.yaml  source=example.com
+      refreshable (remote URL)
+   2) Open Star  [local]
+      uid=Lfq4vZi4G5z1  file=Lfq4vZi4G5z1.yaml  source=example.com
+      refreshable (v2ray subscription)
+
+Select profile number(s) to update (e.g. 1,3 or all; 0 to cancel):
+```
+
+#### List profiles only
+
+```bash
+update-clash-profiles --list
+```
+
+#### Update selected profiles
+
+```bash
+# By name
+update-clash-profiles --update "Open Star"
+
+# Multiple profiles
+update-clash-profiles --update 1 4
+
+# Update all refreshable profiles
+update-clash-profiles --update all
+```
+
+#### Dry run
+
+Download, convert, and validate without replacing files:
+
+```bash
+update-clash-profiles --dry-run --update "Open Star"
+```
+
+#### After updating
+
+Reload the profile in Clash Verge (or switch to another profile and back) so the core picks up the new file.
+
+### Profile Discovery
+
+The script reads:
+
+```text
+~/.local/share/io.github.clash-verge-rev.clash-verge-rev/profiles.yaml
+```
+
+Only items with `type: local` or `type: remote` are listed. Items backed by the same profile directory — including `merge`, `script`, `rules`, `proxies`, and `groups` entries — are ignored.
+
+Profile statuses:
+
+| Status | Meaning |
+|---|---|
+| `refreshable (v2ray subscription)` | Local profile has `# Generated from: <URL>` in its header |
+| `refreshable (remote URL)` | Remote profile has a subscription URL in `profiles.yaml` |
+| `skipped (proxy-providers auto-update)` | Local profile uses `proxy-providers`; Mihomo refreshes those itself |
+| `skipped (no source URL found)` | No way to determine a refresh source |
+
+### How Local Profiles Are Updated
+
+For a local profile with a header like:
+
+```yaml
+# Generated from: https://example.com/api/sub/xxxxx
+```
+
+the script:
+
+1. Fetches the subscription URL.
+2. Decodes plain URI lists or base64-encoded V2Ray subscriptions.
+3. Converts supported proxies and DNS entries into Mihomo YAML.
+4. Validates the result using `verge-mihomo -t`.
+5. Backs up the old profile.
+6. Atomically replaces the local profile file.
+
+The generated profile uses groups:
+
+- `PROXY` — main selector (includes `Auto`, `WireGuard`, `DIRECT`, and all nodes)
+- `Auto` — URL-test group for working nodes
+- `WireGuard` — selector for WireGuard nodes
+
+`PROXY` is uppercase by convention and compatibility with Clash Verge setups that append a global `MATCH,PROXY` rule.
+
+### Validation and Backups
+
+Before replacing any profile, the script runs:
+
+```bash
+verge-mihomo -t -d <clash-verge-app-dir> -f <temporary-profile.yaml>
+```
+
+If validation fails, the original file is left untouched.
+
+Backups are stored in:
+
+```text
+~/.config/clash-verge-profile-updater/backups/
+```
+
+Each backup is named like:
+
+```text
+Lfq4vZi4G5z1.yaml.20261228-131500.bak
+```
+
+### Configuration
+
+Environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CLASH_VERGE_DIR` | `~/.local/share/io.github.clash-verge-rev.clash-verge-rev` | Clash Verge app data directory |
+| `CLASH_PROFILE_BACKUP_DIR` | `~/.config/clash-verge-profile-updater/backups` | Backup output directory |
+| `CLASH_VERGE_CORE` | auto-detected | Explicit path to `verge-mihomo` / `mihomo` core |
+
+CLI option:
+
+```bash
+update-clash-profiles --backup-dir /path/to/backups --update "Open Star"
+```
+
+### Limitations
+
+- **Remote profiles** are also updated automatically by Clash Verge itself; this script provides a manual refresh option.
+- **Proxy-provider profiles** (for example, a minimal local YAML that only declares `proxy-providers`) are listed but skipped because Mihomo updates those providers internally.
+- **OpenVPN URIs** are not supported by Mihomo outbound configs; they are preserved as comments in generated profiles.
+- **Manual local YAML profiles without a `# Generated from:` header** are skipped.
+- Clash Verge's `profiles.yaml` is not modified; only the selected profile file is replaced.
+- Reload the selected profile in Clash Verge after updating.
+
+### Exit Codes
+
+- `0` — success
+- `1` — one or more updates failed, or no profiles were available/updated
+- `2` — invalid selection or configuration error
