@@ -1,0 +1,2152 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["PyYAML"]
+# ///
+"""List, update, and create Clash Verge Rev (Mihomo) profiles.
+
+Subcommands:
+  - ``list``   — discover real Clash Verge profiles (ignoring enhancement templates)
+  - ``update`` — refresh static V2Ray profiles, remote profiles, and WireGuard
+                 entries inside hybrid proxy-provider profiles (default when no
+                 subcommand is given)
+  - ``create`` — generate a new local YAML profile from a subscription URL
+                 (``--mode provider`` hybrid default with auto-updating
+                 ``proxy-providers`` + optional static WireGuard, or
+                 ``--mode static`` full URI conversion)
+
+Updated files are validated with verge-mihomo (or mihomo) before an atomic
+replace, with timestamped backups saved in the backup directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import collections
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+def _find_uv() -> str | None:
+    candidates = (
+        os.environ.get("UV"),
+        shutil.which("uv"),
+        str(Path.home() / ".local" / "bin" / "uv"),
+        str(Path.home() / ".cargo" / "bin" / "uv"),
+        "/opt/homebrew/bin/uv",
+        "/usr/local/bin/uv",
+    )
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+try:
+    import yaml
+except ImportError:
+    if __name__ == "__main__" and not os.environ.get("_CLASH_PROFILES_REEXEC"):
+        uv_bin = _find_uv()
+        script_file = Path(__file__).resolve()
+        if uv_bin and script_file.is_file():
+            os.environ["_CLASH_PROFILES_REEXEC"] = "1"
+            try:
+                os.execv(
+                    uv_bin,
+                    [uv_bin, "run", "--quiet", "--script", str(script_file), *sys.argv[1:]],
+                )
+            except OSError:
+                pass
+    if sys.platform == "darwin":
+        hint = (
+            "install with 'python3 -m pip install --user pyyaml', "
+            "a virtualenv, or 'uv run --script <path-to-clash-profiles>'"
+        )
+    else:
+        hint = (
+            "install 'python3-yaml', 'python3 -m pip install --user pyyaml', "
+            "or 'uv run --script <path-to-clash-profiles>'"
+        )
+    print(f"Error: PyYAML is required ({hint}).", file=sys.stderr)
+    sys.exit(1)
+
+APP_DATA_NAME = "io.github.clash-verge-rev.clash-verge-rev"
+
+
+def default_app_dir() -> Path:
+    env_dir = os.environ.get("CLASH_VERGE_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_DATA_NAME
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")
+    if xdg_data_home:
+        return Path(xdg_data_home).expanduser() / APP_DATA_NAME
+    return Path.home() / ".local" / "share" / APP_DATA_NAME
+
+
+def default_backup_dir() -> Path:
+    env_dir = os.environ.get("CLASH_PROFILE_BACKUP_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".config" / "clash-verge-profile-updater" / "backups"
+
+
+APP_DIR = default_app_dir()
+PROFILES_DIR = APP_DIR / "profiles"
+PROFILES_YAML = APP_DIR / "profiles.yaml"
+DEFAULT_BACKUP_DIR = default_backup_dir()
+
+SOURCE_RE = re.compile(r"^#\s*Generated from:\s*(\S+)\s*$", re.MULTILINE)
+WG_HEADER_RE = re.compile(
+    r"^#\s*Static WireGuard proxies embedded:\s*\d+.*$", re.MULTILINE
+)
+INFO_UUID = "00000000-0000-0000-0000-000000000000"
+
+USER_AGENT = "clash-verge/v2.6.0"
+DEFAULT_INTERVAL = 43200  # 12 hours
+DEFAULT_HEALTH_CHECK_URL = "https://www.gstatic.com/generate_204"
+DEFAULT_HEALTH_CHECK_INTERVAL = 300
+DEFAULT_EXCLUDE_FILTER = "(?i)(باقی|حجم|انقضا|remaining|expire|traffic)"
+
+SKIPPED_PROVIDER_SCHEMES = {"ovpn", "openvpn", "dns"}
+WIREGUARD_SCHEMES = {"wireguard", "wg"}
+
+
+# ---------------------------------------------------------------------------
+# General helpers
+# ---------------------------------------------------------------------------
+
+
+def eprint(*args: object) -> None:
+    print(*args, file=sys.stderr)
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def load_yaml_safe(text: str):
+    try:
+        return yaml.safe_load(text)
+    except Exception:
+        return None
+
+
+def yaml_quote(value: str) -> str:
+    """Return a YAML double-quoted scalar preserving UTF-8 characters."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value}")
+    return value
+
+
+def validate_url(url: str, label: str = "URL") -> str:
+    cleaned = url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"invalid {label} (must start with http:// or https://): {cleaned!r}")
+    return cleaned
+
+
+def slugify(raw: str, fallback: str = "subscription") -> str:
+    lowered = raw.strip().lower()
+    slug = re.sub(r"[^a-z0-9_-]+", "-", lowered)
+    slug = re.sub(r"-{2,}", "-", slug)
+    slug = re.sub(r"_{2,}", "_", slug)
+    slug = slug.strip("-_")
+    return slug or fallback
+
+
+def source_host(url: str | None) -> str:
+    if not url:
+        return "-"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return parsed.hostname or parsed.netloc or parsed.path
+    except Exception:
+        return "-"
+
+
+# ---------------------------------------------------------------------------
+# Profile discovery
+# ---------------------------------------------------------------------------
+
+
+def _find_http_provider(cfg: dict) -> tuple[str | None, str | None, str | None]:
+    """Return (provider_name, url, user_agent) for the first HTTP proxy-provider."""
+    providers = cfg.get("proxy-providers")
+    if not isinstance(providers, dict):
+        return None, None, None
+    for pname, pcfg in providers.items():
+        if not isinstance(pcfg, dict):
+            continue
+        url = pcfg.get("url")
+        if pcfg.get("type") == "http" and isinstance(url, str) and url.strip():
+            ua: str | None = None
+            headers = pcfg.get("header")
+            if isinstance(headers, dict):
+                raw_ua = headers.get("User-Agent") or headers.get("user-agent")
+                if isinstance(raw_ua, list) and raw_ua and isinstance(raw_ua[0], str):
+                    ua = raw_ua[0]
+                elif isinstance(raw_ua, str) and raw_ua.strip():
+                    ua = raw_ua.strip()
+            return str(pname), url.strip(), ua
+    return None, None, None
+
+
+def load_profiles() -> list[dict]:
+    if not PROFILES_YAML.is_file():
+        raise SystemExit(f"Error: profiles.yaml not found: {PROFILES_YAML}")
+    data = yaml.safe_load(PROFILES_YAML.read_text(encoding="utf-8")) or {}
+    items = data.get("items") or []
+    profiles = []
+    for item in items:
+        if item.get("type") not in ("local", "remote"):
+            continue
+        filename = item.get("file")
+        if not filename:
+            continue
+        path = PROFILES_DIR / filename
+        if not path.is_file():
+            continue
+
+        kind = item.get("type")
+        name = item.get("name") or item.get("uid") or filename
+        uid = item.get("uid") or ""
+        source_url = None
+        provider_name = None
+        provider_ua = None
+        status = "unknown"
+
+        if kind == "local":
+            text = read_text(path)
+            match = SOURCE_RE.search(text)
+            if match:
+                source_url = match.group(1)
+                status = "v2ray"
+            else:
+                cfg = load_yaml_safe(text)
+                if isinstance(cfg, dict) and cfg.get("proxy-providers"):
+                    pname, purl, pua = _find_http_provider(cfg)
+                    proxies = cfg.get("proxies")
+                    has_wg = isinstance(proxies, list) and any(
+                        isinstance(p, dict) and p.get("type") == "wireguard"
+                        for p in proxies
+                    )
+                    if purl and has_wg:
+                        source_url = purl
+                        provider_name = pname
+                        provider_ua = pua
+                        status = "hybrid"
+                    else:
+                        source_url = purl
+                        provider_name = pname
+                        status = "provider"
+                else:
+                    status = "nosource"
+        else:  # remote
+            source_url = item.get("url") or item.get("home")
+            status = "remote" if source_url else "nosource"
+
+        profiles.append(
+            {
+                "uid": uid,
+                "name": str(name),
+                "type": kind,
+                "file": filename,
+                "path": path,
+                "source_url": source_url,
+                "provider_name": provider_name,
+                "provider_ua": provider_ua,
+                "status": status,
+            }
+        )
+    return profiles
+
+
+def status_label(profile: dict) -> str:
+    status = profile["status"]
+    if status == "v2ray":
+        return "refreshable (v2ray subscription)"
+    if status == "remote":
+        return "refreshable (remote URL)"
+    if status == "hybrid":
+        return "refreshable (hybrid proxy-provider WireGuard)"
+    if status == "provider":
+        return "skipped (proxy-providers auto-update)"
+    if status == "nosource":
+        return "skipped (no source URL found)"
+    return "skipped"
+
+
+def print_profiles(profiles: list[dict]) -> None:
+    if not profiles:
+        print("No Clash Verge profiles found.")
+        return
+    print("Clash Verge profiles:")
+    for idx, p in enumerate(profiles, 1):
+        print(f"  {idx:2d}) {p['name']}  [{p['type']}]")
+        print(
+            f"      uid={p['uid']}  file={p['file']}  "
+            f"source={source_host(p['source_url'])}"
+        )
+        print(f"      {status_label(p)}")
+
+
+# ---------------------------------------------------------------------------
+# Fetching, header parsing, and subscription decoding
+# ---------------------------------------------------------------------------
+
+
+def build_ssl_context() -> ssl.SSLContext | None:
+    try:
+        ctx = ssl.create_default_context()
+    except Exception:
+        return None
+    if ctx.cert_store_stats().get("x509_ca", 0) > 0:
+        return None
+
+    ca_candidates: list[str] = []
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        ca_candidates.append(certifi.where())
+    except ImportError:
+        pass
+    ca_candidates.extend(
+        (
+            "/etc/ssl/cert.pem",
+            "/opt/homebrew/etc/ca-certificates/cert.pem",
+            "/usr/local/etc/ca-certificates/cert.pem",
+        )
+    )
+    for ca_file in ca_candidates:
+        if not ca_file or not Path(ca_file).is_file():
+            continue
+        try:
+            ctx.load_verify_locations(cafile=ca_file)
+        except (OSError, ssl.SSLError):
+            continue
+        if ctx.cert_store_stats().get("x509_ca", 0) > 0:
+            return ctx
+    return None
+
+
+def fetch_url_with_headers(
+    url: str,
+    user_agent: str = USER_AGENT,
+    timeout: int = 45,
+) -> tuple[str, dict[str, str]]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": user_agent,
+            "Accept": "*/*",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout, context=build_ssl_context()) as resp:
+        raw = resp.read()
+        headers = {k.lower(): v for k, v in resp.headers.items()}
+    return raw.decode("utf-8-sig", errors="replace"), headers
+
+
+def fetch_url(url: str, user_agent: str = USER_AGENT) -> str:
+    text, _ = fetch_url_with_headers(url, user_agent=user_agent)
+    return text
+
+
+def decode_header_title(raw_title: str | None) -> str | None:
+    if not raw_title:
+        return None
+    title = raw_title.strip()
+    if title.lower().startswith("base64:"):
+        encoded = title[7:].strip()
+        encoded += "=" * (-len(encoded) % 4)
+        try:
+            decoded = base64.b64decode(encoded).decode("utf-8", errors="replace").strip()
+            return decoded or None
+        except Exception:
+            return None
+    try:
+        return urllib.parse.unquote(title).strip() or None
+    except Exception:
+        return title or None
+
+
+def parse_update_interval(raw_hours: str | None) -> int | None:
+    if not raw_hours:
+        return None
+    try:
+        hours = float(raw_hours.strip())
+    except ValueError:
+        return None
+    if hours <= 0:
+        return None
+    seconds = int(round(hours * 3600))
+    return seconds if seconds > 0 else None
+
+
+def decode_subscription(raw: str) -> str:
+    text = raw.strip()
+    if "://" in text:
+        return text
+
+    compact = "".join(text.split())
+    if not compact:
+        raise ValueError("subscription response is empty")
+    compact = compact.replace("-", "+").replace("_", "/")
+    compact += "=" * (-len(compact) % 4)
+    try:
+        decoded = base64.b64decode(compact).decode("utf-8-sig", errors="replace")
+    except Exception as exc:
+        raise ValueError(f"cannot base64-decode subscription: {exc}") from exc
+    if "://" not in decoded:
+        raise ValueError("decoded subscription does not contain URI entries")
+    return decoded
+
+
+def is_clash_yaml(text: str) -> bool:
+    if not text.lstrip().startswith(
+        ("proxies:", "proxy-groups:", "proxy-providers:", "mixed-port:", "port:", "mode:", "dns:")
+    ):
+        if "://" in text and "\n" in text and any(
+            line.strip().startswith(("vless://", "ss://", "trojan://", "wireguard://", "vmess://"))
+            for line in text.splitlines()
+        ):
+            return False
+    parsed = load_yaml_safe(text)
+    if not isinstance(parsed, dict):
+        return False
+    keys = {"proxies", "proxy-groups", "proxy-providers", "rules", "mixed-port", "dns"}
+    return bool(keys.intersection(parsed.keys()))
+
+
+def b64decode_any(value: str) -> str:
+    value = value.strip()
+    if ":" in value or "%3a" in value.lower():
+        return urllib.parse.unquote(value)
+    compact = value.replace("-", "+").replace("_", "/")
+    compact += "=" * (-len(compact) % 4)
+    try:
+        return base64.b64decode(compact).decode("utf-8", errors="strict")
+    except Exception:
+        return urllib.parse.unquote(value)
+
+
+def has_ss2022(ss_line: str) -> bool:
+    body = ss_line[len("ss://") :].split("#", 1)[0].split("?", 1)[0]
+    try:
+        if "@" in body:
+            userinfo = urllib.parse.unquote(body.rsplit("@", 1)[0])
+        else:
+            decoded_full = urllib.parse.unquote(body).replace("-", "+").replace("_", "/")
+            decoded_full += "=" * (-len(decoded_full) % 4)
+            userinfo = (
+                base64.b64decode(decoded_full).decode("utf-8", errors="ignore").split("@", 1)[0]
+            )
+        if ":" in userinfo:
+            return userinfo.startswith("2022-")
+        padded = userinfo.replace("-", "+").replace("_", "/")
+        padded += "=" * (-len(padded) % 4)
+        decoded_user = base64.b64decode(padded).decode("utf-8", errors="ignore")
+        return decoded_user.startswith("2022-")
+    except Exception:
+        return False
+
+
+def parse_host_port(hostport: str) -> tuple[str, int]:
+    parsed = urllib.parse.urlsplit("//" + hostport)
+    host = parsed.hostname
+    port = parsed.port
+    if not host or port is None:
+        raise ValueError(f"invalid host:port: {hostport!r}")
+    return host, int(port)
+
+
+# ---------------------------------------------------------------------------
+# URI parsers
+# ---------------------------------------------------------------------------
+
+
+def parse_vless(line: str) -> dict:
+    u = urllib.parse.urlsplit(line)
+    if not u.hostname or u.port is None:
+        raise ValueError("vless URI missing host/port")
+    params = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+    name = urllib.parse.unquote(u.fragment) if u.fragment else f"{u.hostname}:{u.port}"
+    network = params.get("type", "tcp")
+    security = params.get("security", "").lower()
+    host_header = params.get("host", "")
+    sni = params.get("sni") or host_header or u.hostname
+    tls = security in ("tls", "xtls", "reality")
+
+    proxy = {
+        "name": name,
+        "type": "vless",
+        "server": u.hostname,
+        "port": int(u.port),
+        "uuid": urllib.parse.unquote(u.username or ""),
+        "network": network,
+        "tls": tls,
+        "udp": True,
+    }
+    if tls:
+        proxy["servername"] = sni
+        proxy["skip-cert-verify"] = params.get("allowInsecure", "").lower() in ("1", "true") or params.get(
+            "insecure", ""
+        ).lower() in ("1", "true")
+    if params.get("flow"):
+        proxy["flow"] = params["flow"]
+    if params.get("fp"):
+        proxy["client-fingerprint"] = params["fp"]
+    if security == "reality":
+        proxy["reality-opts"] = {
+            "public-key": params.get("pbk", ""),
+        }
+        if params.get("sid"):
+            proxy["reality-opts"]["short-id"] = params["sid"]
+    if network == "ws":
+        proxy["ws-opts"] = {
+            "path": params.get("path", "/") or "/",
+        }
+        if host_header:
+            proxy["ws-opts"]["headers"] = {"Host": host_header}
+    elif network == "grpc":
+        proxy["grpc-opts"] = {
+            "grpc-service-name": params.get("serviceName") or params.get("path", "") or "",
+        }
+    elif network in ("http", "h2"):
+        proxy["h2-opts"] = {"path": params.get("path", "/") or "/"}
+        if host_header:
+            proxy["h2-opts"]["host"] = [h.strip() for h in host_header.split(",") if h.strip()]
+    return proxy
+
+
+def parse_ss(line: str) -> dict:
+    body = line[len("ss://") :]
+    fragment = ""
+    if "#" in body:
+        body, fragment = body.split("#", 1)
+    name = urllib.parse.unquote(fragment) if fragment else ""
+
+    query = ""
+    if "?" in body:
+        body, query = body.split("?", 1)
+
+    if "@" in body:
+        userinfo, hostport = body.rsplit("@", 1)
+        decoded_userinfo = b64decode_any(urllib.parse.unquote(userinfo))
+        if ":" not in decoded_userinfo:
+            raise ValueError("ss userinfo is not method:password")
+        method, password = decoded_userinfo.split(":", 1)
+        host, port = parse_host_port(hostport)
+    else:
+        decoded = b64decode_any(urllib.parse.unquote(body))
+        if "@" not in decoded or ":" not in decoded.split("@", 1)[0]:
+            raise ValueError("legacy ss URI is not method:password@host:port")
+        userinfo, hostport = decoded.rsplit("@", 1)
+        method, password = userinfo.split(":", 1)
+        host, port = parse_host_port(hostport)
+
+    if not name:
+        name = f"{host}:{port}"
+
+    proxy = {
+        "name": name,
+        "type": "ss",
+        "server": host,
+        "port": port,
+        "cipher": method,
+        "password": password,
+        "udp": True,
+    }
+
+    params = {k: v[-1] for k, v in urllib.parse.parse_qs(query, keep_blank_values=True).items()}
+    plugin = params.get("plugin")
+    if plugin:
+        parts = [p for p in urllib.parse.unquote(plugin).split(";") if p]
+        plugin_name = parts[0]
+        opts: dict = {}
+        for part in parts[1:]:
+            if "=" in part:
+                k, v = part.split("=", 1)
+                opts[k] = v
+            else:
+                opts[part] = True
+        if plugin_name in ("obfs-local", "simple-obfs", "obfs"):
+            proxy["plugin"] = "obfs"
+            proxy_opts: dict = {}
+            if "obfs" in opts:
+                proxy_opts["mode"] = opts["obfs"]
+            elif "mode" in opts:
+                proxy_opts["mode"] = opts["mode"]
+            if "obfs-host" in opts:
+                proxy_opts["host"] = opts["obfs-host"]
+            elif "host" in opts:
+                proxy_opts["host"] = opts["host"]
+            proxy["plugin-opts"] = proxy_opts
+        elif plugin_name == "v2ray-plugin":
+            proxy["plugin"] = "v2ray-plugin"
+            proxy_opts = {"mode": opts.get("mode", "websocket")}
+            if "tls" in opts:
+                proxy_opts["tls"] = True
+            if "host" in opts:
+                proxy_opts["host"] = opts["host"]
+            if "path" in opts:
+                proxy_opts["path"] = opts["path"]
+            proxy["plugin-opts"] = proxy_opts
+    return proxy
+
+
+def parse_wireguard(line: str) -> dict:
+    """Parse a wireguard:// or wg:// URI into a Mihomo proxy dict."""
+    u = urllib.parse.urlsplit(line)
+    if not u.hostname or u.port is None:
+        raise ValueError("wireguard URI missing host or port")
+
+    raw_params = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+    params = {
+        key.lower().replace("-", "").replace("_", ""): values[-1]
+        for key, values in raw_params.items()
+    }
+
+    private_key = urllib.parse.unquote(u.username or "").strip()
+    if not private_key:
+        raise ValueError("wireguard URI missing private key")
+
+    public_key = params.get("publickey", "").strip()
+    if not public_key:
+        raise ValueError("wireguard URI missing publickey")
+
+    address_raw = params.get("address") or params.get("ip") or params.get("localaddress") or ""
+    ipv4: str | None = None
+    ipv6: str | None = None
+    for part in address_raw.split(","):
+        addr = part.strip().split("/", 1)[0].strip()
+        if not addr:
+            continue
+        if ":" in addr and ipv6 is None:
+            ipv6 = addr
+        elif "." in addr and ipv4 is None:
+            ipv4 = addr
+
+    if not ipv4 and not ipv6:
+        raise ValueError("wireguard URI missing address/ip")
+
+    name = urllib.parse.unquote(u.fragment).strip() if u.fragment else f"{u.hostname}:{u.port}"
+    if not name:
+        name = f"{u.hostname}:{u.port}"
+
+    proxy: dict = {
+        "name": name,
+        "type": "wireguard",
+        "server": u.hostname,
+        "port": int(u.port),
+    }
+    if ipv4:
+        proxy["ip"] = ipv4
+    if ipv6:
+        proxy["ipv6"] = ipv6
+    proxy["private-key"] = private_key
+    proxy["public-key"] = public_key
+
+    psk = (params.get("presharedkey") or params.get("psk") or "").strip()
+    if psk:
+        proxy["pre-shared-key"] = psk
+
+    if ipv4 and ipv6:
+        allowed_ips = ["0.0.0.0/0", "::/0"]
+    elif ipv6:
+        allowed_ips = ["::/0"]
+    else:
+        allowed_ips = ["0.0.0.0/0"]
+    proxy["allowed-ips"] = allowed_ips
+    proxy["udp"] = True
+
+    if params.get("mtu"):
+        mtu = int(params["mtu"])
+        if mtu > 0:
+            proxy["mtu"] = mtu
+
+    keepalive_raw = params.get("keepalive") or params.get("persistentkeepalive")
+    if keepalive_raw:
+        keepalive = int(keepalive_raw)
+        if keepalive >= 0:
+            proxy["persistent-keepalive"] = keepalive
+
+    reserved_raw = params.get("reserved", "").strip()
+    if reserved_raw:
+        reserved_parts = [p.strip() for p in reserved_raw.split(",") if p.strip()]
+        if reserved_parts and all(re.fullmatch(r"\d+", p) for p in reserved_parts):
+            proxy["reserved"] = [int(p) for p in reserved_parts]
+
+    proxy["remote-dns-resolve"] = True
+
+    if params.get("dns"):
+        dns_list = [part.strip() for part in re.split(r"[,;]", params["dns"]) if part.strip()]
+        if dns_list:
+            proxy["dns"] = dns_list
+
+    return proxy
+
+
+def extract_wireguard_proxies(decoded: str) -> list[dict]:
+    """Extract and deduplicate wireguard:// / wg:// entries from decoded text."""
+    wg_proxies: list[dict] = []
+    seen_names: set[str] = set()
+    for raw_line in decoded.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "://" not in line:
+            continue
+        scheme = line.split("://", 1)[0].lower()
+        if scheme not in WIREGUARD_SCHEMES:
+            continue
+        try:
+            wg_proxy = parse_wireguard(line)
+        except Exception as exc:
+            eprint(f"  Warning: skipped malformed {scheme} URI: {exc}")
+            continue
+        base = wg_proxy["name"]
+        unique = base
+        idx = 2
+        while unique in seen_names:
+            unique = f"{base} #{idx}"
+            idx += 1
+        seen_names.add(unique)
+        wg_proxy["name"] = unique
+        wg_proxies.append(wg_proxy)
+    return wg_proxies
+
+
+def parse_dns_line(line: str) -> str | None:
+    u = urllib.parse.urlsplit(line)
+    if not u.hostname:
+        return None
+    params = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+    dtype = params.get("type", "udp").lower()
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    port = f":{u.port}" if u.port else ""
+
+    if dtype == "https":
+        path = params.get("path") or u.path or "/dns-query"
+        if not path.startswith("/"):
+            path = "/" + path
+        return f"https://{host}{port}{path}"
+    if dtype in ("tls", "dot"):
+        return f"tls://{host}{port}"
+    if dtype == "tcp":
+        return f"tcp://{host}{port}"
+    if dtype == "quic":
+        return f"quic://{host}{port}"
+    if dtype == "udp":
+        return f"{host}{port}"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Subscription inspection & profile conversion/rendering
+# ---------------------------------------------------------------------------
+
+
+def inspect_subscription_data(raw: str, headers: dict[str, str]) -> dict:
+    title = decode_header_title(headers.get("profile-title"))
+    interval = parse_update_interval(headers.get("profile-update-interval"))
+
+    info: dict = {
+        "title": title,
+        "interval": interval,
+        "is_clash_yaml": False,
+        "schemes": collections.Counter(),
+        "ss2022_count": 0,
+        "wireguard_proxies": [],
+    }
+
+    if is_clash_yaml(raw):
+        info["is_clash_yaml"] = True
+        return info
+
+    try:
+        decoded = decode_subscription(raw)
+    except ValueError:
+        return info
+
+    for raw_line in decoded.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or "://" not in stripped:
+            continue
+        scheme = stripped.split("://", 1)[0].lower()
+        info["schemes"][scheme] += 1
+        if scheme == "ss" and has_ss2022(stripped):
+            info["ss2022_count"] += 1
+
+    info["wireguard_proxies"] = extract_wireguard_proxies(decoded)
+    return info
+
+
+def print_inspection_summary(
+    info: dict,
+    url: str,
+    mode: str,
+    include_wireguard: bool,
+) -> None:
+    host = source_host(url)
+    title = info.get("title")
+    interval = info.get("interval")
+    eprint(f"Inspected {host}" + (f" (title: {title})" if title else ""))
+    if interval and mode == "provider":
+        eprint(f"  Server update interval: {interval}s ({interval / 3600:g}h)")
+
+    if info.get("is_clash_yaml"):
+        eprint(
+            "  Note: this URL already returns Clash YAML; Clash Verge Rev can also "
+            "import it directly as a Remote profile."
+        )
+        return
+
+    schemes: collections.Counter = info.get("schemes") or collections.Counter()
+    if not schemes:
+        eprint("  Warning: no URI schemes detected in response body.")
+        return
+
+    parts = []
+    for scheme, count in schemes.items():
+        if scheme == "ss" and info.get("ss2022_count"):
+            parts.append(f"{count} ss ({info['ss2022_count']} Shadowsocks-2022)")
+        else:
+            parts.append(f"{count} {scheme}")
+    eprint(f"  Detected entries: {', '.join(parts)}")
+
+    if mode == "provider":
+        wg_proxies: list[dict] = info.get("wireguard_proxies") or []
+        has_wg_scheme = any(s in WIREGUARD_SCHEMES for s in schemes)
+        if include_wireguard and wg_proxies:
+            eprint(
+                f"  Hybrid mode: embedding {len(wg_proxies)} WireGuard node(s) as static proxies "
+                "(refresh them later with 'clash-profiles update')."
+            )
+        elif not include_wireguard and has_wg_scheme:
+            eprint(
+                "  Note: WireGuard entries skipped (--no-wireguard); Mihomo proxy-providers "
+                "does not parse wireguard:// URIs."
+            )
+
+        skipped = [s for s in schemes if s in SKIPPED_PROVIDER_SCHEMES]
+        if skipped:
+            eprint(f"  Note: Mihomo proxy-providers skips: {', '.join(sorted(skipped))}.")
+
+
+def convert_subscription(text: str, source_url: str) -> str:
+    decoded = decode_subscription(text)
+    proxies: list[dict] = []
+    dns_servers: list[str] = []
+    omitted: list[str] = []
+    seen_names: set[str] = set()
+
+    def unique_name(proxy: dict) -> dict:
+        base = proxy["name"]
+        name = base
+        n = 2
+        while name in seen_names:
+            name = f"{base} #{n}"
+            n += 1
+        seen_names.add(name)
+        proxy["name"] = name
+        return proxy
+
+    for raw_line in decoded.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        scheme = line.split("://", 1)[0].lower() if "://" in line else ""
+        try:
+            if scheme == "vless":
+                proxies.append(unique_name(parse_vless(line)))
+            elif scheme == "ss":
+                proxies.append(unique_name(parse_ss(line)))
+            elif scheme in WIREGUARD_SCHEMES:
+                proxies.append(unique_name(parse_wireguard(line)))
+            elif scheme == "dns":
+                server = parse_dns_line(line)
+                if server and server not in dns_servers:
+                    dns_servers.append(server)
+            else:
+                omitted.append(line)
+        except Exception as exc:
+            eprint(f"Warning: skipped malformed {scheme or 'entry'} URI: {exc}")
+            omitted.append(line)
+
+    if not proxies:
+        raise ValueError("no supported proxy entries found in subscription")
+
+    nameservers = list(dns_servers)
+    fallback_dns = "https://1.1.1.1/dns-query"
+    if fallback_dns not in nameservers:
+        nameservers.append(fallback_dns)
+
+    def is_info(proxy: dict) -> bool:
+        name = proxy.get("name", "")
+        return proxy.get("type") == "vless" and (
+            proxy.get("uuid") == INFO_UUID
+            or "باقی" in name
+            or "remaining" in name.lower()
+        )
+
+    info_names = [p["name"] for p in proxies if is_info(p)]
+    working = [p for p in proxies if not is_info(p)]
+    working_names = [p["name"] for p in working]
+    wg_names = [p["name"] for p in working if p["type"] == "wireguard"]
+
+    proxy_groups: list[dict] = []
+    proxy_choices: list[str] = []
+    if working_names:
+        proxy_choices.append("Auto")
+        auto_group = {
+            "name": "Auto",
+            "type": "url-test",
+            "url": DEFAULT_HEALTH_CHECK_URL,
+            "interval": DEFAULT_HEALTH_CHECK_INTERVAL,
+            "tolerance": 50,
+            "proxies": list(working_names),
+        }
+    else:
+        auto_group = None
+
+    if wg_names:
+        proxy_choices.append("WireGuard")
+        wg_group = {
+            "name": "WireGuard",
+            "type": "select",
+            "proxies": [*wg_names, "DIRECT"],
+        }
+    else:
+        wg_group = None
+
+    proxy_choices.append("DIRECT")
+    proxy_choices.extend(working_names)
+    proxy_choices.extend(info_names)
+
+    proxy_groups.append(
+        {
+            "name": "PROXY",
+            "type": "select",
+            "proxies": proxy_choices,
+        }
+    )
+    if auto_group:
+        proxy_groups.append(auto_group)
+    if wg_group:
+        proxy_groups.append(wg_group)
+
+    rules = [
+        "DOMAIN-SUFFIX,local,DIRECT",
+        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+        "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+        "IP-CIDR6,::1/128,DIRECT,no-resolve",
+        "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+        "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+        "MATCH,PROXY",
+    ]
+
+    cfg = {
+        "mixed-port": 7890,
+        "allow-lan": False,
+        "bind-address": "127.0.0.1",
+        "mode": "rule",
+        "log-level": "info",
+        "ipv6": False,
+        "unified-delay": True,
+        "tcp-concurrent": True,
+        "external-controller": "127.0.0.1:9090",
+        "dns": {
+            "enable": True,
+            "ipv6": False,
+            "enhanced-mode": "fake-ip",
+            "fake-ip-range": "198.18.0.1/16",
+            "default-nameserver": ["1.1.1.1", "8.8.8.8"],
+            "nameserver": nameservers,
+        },
+        "proxies": proxies,
+        "proxy-groups": proxy_groups,
+        "rules": rules,
+    }
+
+    type_counts = collections.Counter(p["type"] for p in proxies)
+    labels = {
+        "vless": "VLESS",
+        "ss": "Shadowsocks-2022"
+        if proxies
+        and all(
+            p.get("cipher", "").startswith("2022-")
+            for p in proxies
+            if p.get("type") == "ss"
+        )
+        else "Shadowsocks",
+        "wireguard": "WireGuard",
+    }
+    parts = [f"{count} {labels.get(ptype, ptype)}" for ptype, count in type_counts.items()]
+    summary = " + ".join(parts) + f" ({len(proxies)} total)"
+
+    header_lines = [
+        "# Clash Verge / Mihomo local profile",
+        f"# Generated from: {source_url}",
+        "# Import in Clash Verge: Profiles -> New -> Local -> select this file.",
+        "#",
+        f"# Included: {summary}.",
+    ]
+    if type_counts.get("wireguard"):
+        header_lines.append(
+            "# All WireGuard configs are complete (keys, PSK, address, MTU, keepalive, DNS)."
+        )
+    if dns_servers:
+        header_lines.append("# Subscription DNS endpoints are mapped into dns.nameserver below.")
+    if omitted:
+        header_lines.append(
+            f"# {len(omitted)} unsupported subscription entries are kept as comments at the bottom."
+        )
+    header_lines.append("")
+
+    body = yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False, width=100000)
+    output = "\n".join(header_lines) + "\n" + body
+    if omitted:
+        output += "\n# Omitted subscription entries (unsupported by Mihomo):\n"
+        for line in omitted:
+            output += f"# - {line}\n"
+    if not output.endswith("\n"):
+        output += "\n"
+    return output
+
+
+def _yaml_scalar(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    return yaml_quote(str(value))
+
+
+def _render_proxy_block(proxy: dict) -> list[str]:
+    lines: list[str] = []
+    first = True
+    for key, value in proxy.items():
+        prefix = "  - " if first else "    "
+        first = False
+        if isinstance(value, list):
+            lines.append(f"{prefix}{key}:")
+            for item in value:
+                lines.append(f"      - {_yaml_scalar(item)}")
+        else:
+            lines.append(f"{prefix}{key}: {_yaml_scalar(value)}")
+    return lines
+
+
+def render_provider_profile_yaml(
+    *,
+    slug: str,
+    url: str,
+    interval: int,
+    health_check_url: str,
+    health_check_interval: int,
+    filter_regex: str | None,
+    exclude_filter: str | None,
+    include_udp: bool,
+    custom_user_agent: str | None,
+    wireguard_proxies: list[dict] | None = None,
+) -> str:
+    wg_list = wireguard_proxies or []
+    wg_names = [str(p["name"]) for p in wg_list]
+
+    # Intentionally omit "# Generated from:" so update mode recognizes this file
+    # as a proxy-provider (or hybrid) profile rather than overwriting it with a
+    # static V2Ray conversion.
+    lines = [
+        "# Clash Verge Rev (Mihomo) proxy-provider profile",
+        "# Created by clash-profiles create",
+        f"# Provider: {slug}",
+        "# Import in Clash Verge Rev: Profiles -> New -> Local -> select this file.",
+        f"# Nodes auto-update every {interval}s inside Mihomo (Proxies -> Proxy Providers).",
+    ]
+    if wg_list:
+        lines.append(
+            f"# Static WireGuard proxies embedded: {len(wg_list)} "
+            "(run 'clash-profiles update' if WireGuard keys/endpoints change)."
+        )
+    lines.extend(
+        [
+            "",
+            "mode: rule",
+            "log-level: info",
+            "ipv6: false",
+            "",
+            "dns:",
+            "  enable: true",
+            "  ipv6: false",
+            "  enhanced-mode: fake-ip",
+            "  fake-ip-range: 198.18.0.1/16",
+            "  default-nameserver:",
+            "    - 1.1.1.1",
+            "    - 8.8.8.8",
+            "  nameserver:",
+            "    - https://1.1.1.1/dns-query",
+            "    - https://8.8.8.8/dns-query",
+            "  direct-nameserver:",
+            "    - 1.1.1.1",
+            "    - 8.8.8.8",
+            "",
+        ]
+    )
+
+    if wg_list:
+        lines.append("proxies:")
+        for idx, wg_proxy in enumerate(wg_list):
+            if idx > 0:
+                lines.append("")
+            lines.extend(_render_proxy_block(wg_proxy))
+        lines.append("")
+
+    lines.extend(
+        [
+            "proxy-providers:",
+            f"  {slug}:",
+            "    type: http",
+            f"    url: {yaml_quote(url)}",
+            f"    path: ./providers/{slug}.yaml",
+            f"    interval: {interval}",
+            "    health-check:",
+            "      enable: true",
+            f"      url: {yaml_quote(health_check_url)}",
+            f"      interval: {health_check_interval}",
+        ]
+    )
+
+    if exclude_filter:
+        lines.append(f"    exclude-filter: {yaml_quote(exclude_filter)}")
+    if filter_regex:
+        lines.append(f"    filter: {yaml_quote(filter_regex)}")
+    if custom_user_agent:
+        lines.extend(
+            [
+                "    header:",
+                "      User-Agent:",
+                f"        - {yaml_quote(custom_user_agent)}",
+            ]
+        )
+    if include_udp:
+        lines.extend(
+            [
+                "    override:",
+                "      udp: true",
+            ]
+        )
+
+    proxy_group_proxies = ["Auto"]
+    if wg_names:
+        proxy_group_proxies.append("WireGuard")
+    proxy_group_proxies.append("DIRECT")
+    proxy_group_proxies.extend(wg_names)
+
+    lines.extend(
+        [
+            "",
+            "proxy-groups:",
+            "  - name: PROXY",
+            "    type: select",
+            "    use:",
+            f"      - {slug}",
+            "    proxies:",
+        ]
+    )
+    for name in proxy_group_proxies:
+        lines.append(f"      - {yaml_quote(name) if name not in ('Auto', 'WireGuard', 'DIRECT') else name}")
+
+    lines.extend(
+        [
+            "",
+            "  - name: Auto",
+            "    type: url-test",
+            "    use:",
+            f"      - {slug}",
+        ]
+    )
+    if wg_names:
+        lines.append("    proxies:")
+        for name in wg_names:
+            lines.append(f"      - {yaml_quote(name)}")
+    lines.extend(
+        [
+            f"    url: {yaml_quote(health_check_url)}",
+            f"    interval: {health_check_interval}",
+            "    tolerance: 50",
+        ]
+    )
+
+    if wg_names:
+        lines.extend(
+            [
+                "",
+                "  - name: WireGuard",
+                "    type: select",
+                "    proxies:",
+            ]
+        )
+        for name in wg_names:
+            lines.append(f"      - {yaml_quote(name)}")
+        lines.append("      - DIRECT")
+
+    lines.extend(
+        [
+            "",
+            "rules:",
+            "  - DOMAIN-SUFFIX,local,DIRECT",
+            "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+            "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+            "  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+            "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+            "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "  - IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+            "  - IP-CIDR6,::1/128,DIRECT,no-resolve",
+            "  - IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+            "  - IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+            "  - MATCH,PROXY",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _extract_leading_comments(text: str) -> list[str]:
+    header: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("#"):
+            header.append(line)
+        elif not line.strip():
+            if header:
+                break
+        else:
+            break
+    return header
+
+
+def _dedupe_preserving_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def refresh_hybrid_profile(old_text: str, source_url: str, user_agent: str | None = None) -> str:
+    """Refresh static WireGuard proxies inside a hybrid proxy-provider YAML profile."""
+    fetched = fetch_url(source_url, user_agent=user_agent or USER_AGENT)
+    decoded = decode_subscription(fetched)
+    new_wg_proxies = extract_wireguard_proxies(decoded)
+    new_wg_names = [str(p["name"]) for p in new_wg_proxies]
+
+    cfg = yaml.safe_load(old_text)
+    if not isinstance(cfg, dict):
+        raise ValueError("existing hybrid profile is not a valid YAML mapping")
+
+    existing_proxies = cfg.get("proxies") if isinstance(cfg.get("proxies"), list) else []
+    old_wg_names = {
+        str(p.get("name"))
+        for p in existing_proxies
+        if isinstance(p, dict) and p.get("type") == "wireguard" and p.get("name")
+    }
+    kept_proxies = [
+        p
+        for p in existing_proxies
+        if not (isinstance(p, dict) and p.get("type") == "wireguard")
+    ]
+    combined_proxies = [*kept_proxies, *new_wg_proxies]
+    if combined_proxies:
+        cfg["proxies"] = combined_proxies
+    elif "proxies" in cfg:
+        del cfg["proxies"]
+
+    groups = cfg.get("proxy-groups") if isinstance(cfg.get("proxy-groups"), list) else []
+    updated_groups: list[dict] = []
+    has_wg_group = False
+    for group in groups:
+        if not isinstance(group, dict):
+            updated_groups.append(group)
+            continue
+        gname = group.get("name")
+        if gname == "WireGuard":
+            if new_wg_names:
+                new_group = dict(group)
+                new_group["proxies"] = [*new_wg_names, "DIRECT"]
+                updated_groups.append(new_group)
+                has_wg_group = True
+            continue
+        if gname == "PROXY":
+            new_group = dict(group)
+            cur = [str(x) for x in (group.get("proxies") or [])]
+            filtered = [x for x in cur if x not in old_wg_names and x != "WireGuard"]
+            if new_wg_names:
+                insert_idx = filtered.index("Auto") + 1 if "Auto" in filtered else 0
+                filtered.insert(insert_idx, "WireGuard")
+                filtered.extend(new_wg_names)
+            new_group["proxies"] = _dedupe_preserving_order(filtered)
+            updated_groups.append(new_group)
+            continue
+        if gname == "Auto":
+            new_group = dict(group)
+            cur = [str(x) for x in (group.get("proxies") or [])]
+            filtered = [x for x in cur if x not in old_wg_names]
+            filtered.extend(new_wg_names)
+            deduped = _dedupe_preserving_order(filtered)
+            if deduped:
+                new_group["proxies"] = deduped
+            elif "proxies" in new_group and new_group.get("use"):
+                del new_group["proxies"]
+            updated_groups.append(new_group)
+            continue
+        updated_groups.append(group)
+
+    if new_wg_names and not has_wg_group:
+        updated_groups.append(
+            {
+                "name": "WireGuard",
+                "type": "select",
+                "proxies": [*new_wg_names, "DIRECT"],
+            }
+        )
+    if updated_groups:
+        cfg["proxy-groups"] = updated_groups
+
+    header_lines = _extract_leading_comments(old_text)
+    updated_header: list[str] = []
+    replaced_wg_line = False
+    for line in header_lines:
+        if WG_HEADER_RE.match(line):
+            if new_wg_names:
+                updated_header.append(
+                    f"# Static WireGuard proxies embedded: {len(new_wg_names)} "
+                    "(run 'clash-profiles update' if WireGuard keys/endpoints change)."
+                )
+            replaced_wg_line = True
+        else:
+            updated_header.append(line)
+    if not replaced_wg_line and new_wg_names:
+        updated_header.append(
+            f"# Static WireGuard proxies embedded: {len(new_wg_names)} "
+            "(run 'clash-profiles update' if WireGuard keys/endpoints change)."
+        )
+
+    body = yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False, width=100000)
+    if updated_header:
+        return "\n".join(updated_header) + "\n\n" + body
+    return body
+
+
+# ---------------------------------------------------------------------------
+# Mihomo core detection, validation, and live verification
+# ---------------------------------------------------------------------------
+
+
+def preferred_core_names() -> list[str]:
+    names = ["verge-mihomo", "verge-mihomo-alpha"]
+    verge_yaml = APP_DIR / "verge.yaml"
+    if verge_yaml.is_file():
+        cfg = load_yaml_safe(read_text(verge_yaml))
+        if isinstance(cfg, dict):
+            selected = cfg.get("clash_core")
+            if isinstance(selected, str) and selected in names:
+                names.remove(selected)
+                names.insert(0, selected)
+    return names
+
+
+def resolve_executable(candidate: str | Path | None) -> str | None:
+    if not candidate:
+        return None
+    raw = str(candidate)
+    path = Path(raw).expanduser()
+    if path.is_file() and os.access(path, os.X_OK):
+        return str(path)
+    has_sep = os.sep in raw or (bool(os.altsep) and os.altsep in raw)
+    if not has_sep:
+        found = shutil.which(raw)
+        if found and Path(found).is_file() and os.access(found, os.X_OK):
+            return str(found)
+    return None
+
+
+def find_core() -> str | None:
+    env_core = os.environ.get("CLASH_VERGE_CORE")
+    if env_core:
+        return resolve_executable(env_core)
+
+    core_names = preferred_core_names()
+    candidates: list[str | Path | None] = []
+    if sys.platform == "darwin":
+        bundles = (
+            Path("/Applications/Clash Verge.app"),
+            Path.home() / "Applications" / "Clash Verge.app",
+            Path("/Applications/Clash Verge Rev.app"),
+            Path.home() / "Applications" / "Clash Verge Rev.app",
+        )
+        for bundle in bundles:
+            for name in core_names:
+                candidates.append(bundle / "Contents" / "MacOS" / name)
+        for name in (*core_names, "mihomo"):
+            candidates.append(shutil.which(name))
+        for prefix in (Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
+            for name in (*core_names, "mihomo"):
+                candidates.append(prefix / name)
+    else:
+        for name in (*core_names, "mihomo"):
+            candidates.append(Path("/usr/bin") / name)
+            candidates.append(shutil.which(name))
+
+    for candidate in candidates:
+        resolved = resolve_executable(candidate)
+        if resolved:
+            return resolved
+    return None
+
+
+def missing_core_error() -> tuple[int, str]:
+    env_core = os.environ.get("CLASH_VERGE_CORE")
+    if env_core:
+        return 2, f"Error: CLASH_VERGE_CORE is not an executable file: {env_core}"
+    if sys.platform == "darwin":
+        return (
+            1,
+            "Error: no Clash/Mihomo core found (checked Clash Verge.app, PATH, "
+            "and Homebrew; set CLASH_VERGE_CORE to override).",
+        )
+    return (
+        1,
+        "Error: no Clash/Mihomo core found (looked for verge-mihomo/mihomo; "
+        "set CLASH_VERGE_CORE to override).",
+    )
+
+
+def validate_with_core(core: str, path: Path, workdir: Path | None = None) -> tuple[bool, str]:
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if workdir is not None:
+        run_dir = workdir
+    elif APP_DIR.is_dir():
+        run_dir = APP_DIR
+    else:
+        temp_dir = tempfile.TemporaryDirectory(prefix="mihomo-validate-")
+        run_dir = Path(temp_dir.name)
+    try:
+        try:
+            proc = subprocess.run(
+                [core, "-t", "-d", str(run_dir), "-f", str(path)],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "validation timed out"
+        except OSError as exc:
+            return False, f"failed to run core: {exc}"
+        output = (proc.stdout + "\n" + proc.stderr).strip()
+        ok = proc.returncode == 0 and "test is successful" in output
+        return ok, output
+    finally:
+        if temp_dir is not None:
+            temp_dir.cleanup()
+
+
+def validate_yaml_text(core: str, yaml_text: str) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="mihomo-validate-") as tmp:
+        cfg_path = Path(tmp) / "config.yaml"
+        cfg_path.write_text(yaml_text, encoding="utf-8")
+        return validate_with_core(core, cfg_path, workdir=Path(tmp))
+
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def verify_live_provider(
+    core: str,
+    yaml_text: str,
+    slug: str,
+    expected_static_names: list[str] | None = None,
+    timeout: float = 15.0,
+) -> tuple[bool, list[dict], list[dict], str]:
+    port = find_free_port()
+    live_yaml = re.sub(
+        r"^external-controller\s*:.*$",
+        f"external-controller: 127.0.0.1:{port}",
+        yaml_text,
+        flags=re.MULTILINE,
+    )
+    if live_yaml == yaml_text:
+        live_yaml = f"external-controller: 127.0.0.1:{port}\n" + yaml_text
+
+    # Disable active health-checks during quick verification
+    live_yaml = re.sub(
+        r"(health-check:\s*\n\s*enable:\s*)true",
+        r"\1false",
+        live_yaml,
+    )
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with tempfile.TemporaryDirectory(prefix="mihomo-live-") as tmp:
+        cfg_path = Path(tmp) / "config.yaml"
+        cfg_path.write_text(live_yaml, encoding="utf-8")
+        proc = subprocess.Popen(
+            [core, "-d", tmp, "-f", str(cfg_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        proxies: list[dict] = []
+        static_proxies: list[dict] = []
+        loaded = False
+        deadline = time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.3)
+                try:
+                    with opener.open(f"http://127.0.0.1:{port}/providers/proxies", timeout=2) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    prov = data.get("providers", {}).get(slug, {})
+                    proxies = prov.get("proxies") or []
+                    updated_at = str(prov.get("updatedAt") or "")
+                    if proxies or (updated_at and not updated_at.startswith("0001-01-01")):
+                        loaded = True
+                        break
+                except Exception:
+                    continue
+
+            if loaded and expected_static_names:
+                try:
+                    with opener.open(f"http://127.0.0.1:{port}/proxies", timeout=2) as resp:
+                        pdata = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    all_proxies = pdata.get("proxies") or {}
+                    for name in expected_static_names:
+                        entry = all_proxies.get(name)
+                        if isinstance(entry, dict):
+                            static_proxies.append(entry)
+                except Exception:
+                    pass
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    out, err = proc.communicate(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    out, err = proc.communicate()
+            else:
+                out, err = proc.communicate()
+
+        logs = (out + "\n" + err).strip()
+        if not loaded:
+            return False, [], [], logs
+        return True, proxies, static_proxies, logs
+
+
+# ---------------------------------------------------------------------------
+# Updating profiles
+# ---------------------------------------------------------------------------
+
+
+def build_new_content(profile: dict, old_text: str) -> str:
+    if not profile["source_url"]:
+        raise ValueError("no source URL")
+    if profile["status"] == "hybrid":
+        return refresh_hybrid_profile(
+            old_text,
+            profile["source_url"],
+            user_agent=profile.get("provider_ua"),
+        )
+    fetched = fetch_url(profile["source_url"])
+    if is_clash_yaml(fetched):
+        return fetched if fetched.endswith("\n") else fetched + "\n"
+    return convert_subscription(fetched, profile["source_url"])
+
+
+def backup_file(path: Path, backup_dir: Path) -> Path:
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(backup_dir, 0o700)
+    except OSError:
+        pass
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = backup_dir / f"{path.name}.{stamp}.bak"
+    counter = 2
+    while dest.exists():
+        dest = backup_dir / f"{path.name}.{stamp}-{counter}.bak"
+        counter += 1
+    shutil.copy2(path, dest)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
+    return dest
+
+
+def summary_from_yaml(text: str) -> str:
+    cfg = load_yaml_safe(text)
+    if not isinstance(cfg, dict):
+        return "non-YAML config"
+    parts: list[str] = []
+    proxies = cfg.get("proxies")
+    if isinstance(proxies, list) and proxies:
+        counts = collections.Counter(
+            p.get("type", "?") for p in proxies if isinstance(p, dict)
+        )
+        pdesc = ", ".join(f"{n} {t}" for t, n in counts.items())
+        parts.append(f"proxies: {len(proxies)} ({pdesc})")
+    providers = cfg.get("proxy-providers")
+    if isinstance(providers, dict) and providers:
+        parts.append(f"proxy-providers: {len(providers)}")
+    groups = cfg.get("proxy-groups")
+    if isinstance(groups, list):
+        parts.append(f"groups: {len(groups)}")
+    return ", ".join(parts) if parts else "Clash YAML"
+
+
+def new_content_equivalent(old_text: str, new_text: str) -> bool:
+    if old_text == new_text:
+        return True
+    old_cfg = load_yaml_safe(old_text)
+    new_cfg = load_yaml_safe(new_text)
+    if old_cfg is None or new_cfg is None:
+        return False
+    return old_cfg == new_cfg
+
+
+def update_profile(profile: dict, core: str, backup_dir: Path, dry_run: bool) -> bool:
+    if profile["status"] not in ("v2ray", "remote", "hybrid"):
+        print(f"- Skipping {profile['name']}: {status_label(profile)}")
+        return False
+
+    print(f"- Fetching {profile['name']} from {source_host(profile['source_url'])}...")
+    old_text = read_text(profile["path"])
+    try:
+        new_text = build_new_content(profile, old_text)
+    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError) as exc:
+        eprint(f"  ERROR: {exc}")
+        return False
+
+    if new_content_equivalent(old_text, new_text):
+        print("  Already up to date.")
+        return True
+
+    profiles_dir = profile["path"].parent
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        prefix=".profile-update-", suffix=".yaml", dir=str(profiles_dir)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            fh.write(new_text)
+        try:
+            os.chmod(tmp_path, profile["path"].stat().st_mode & 0o777)
+        except OSError:
+            pass
+        ok, output = validate_with_core(core, tmp_path)
+        if not ok:
+            eprint("  ERROR: new config failed validation:")
+            for line in output.splitlines()[-8:]:
+                eprint(f"    {line}")
+            return False
+        print(f"  Validated: {summary_from_yaml(new_text)}")
+        if dry_run:
+            print("  Dry run: file not modified.")
+            return True
+
+        backup = backup_file(profile["path"], backup_dir)
+        os.replace(tmp_path, profile["path"])
+        print(f"  Updated {profile['file']} (backup: {backup})")
+        return True
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def select_profiles(profiles: list[dict], selectors: list[str]) -> list[dict]:
+    selected: list[dict] = []
+    if any(token.lower() in {"all", "*"} for token in selectors):
+        return profiles
+    for selector in selectors:
+        token = selector.strip()
+        if not token:
+            continue
+        if token.isdigit():
+            idx = int(token)
+            if 1 <= idx <= len(profiles):
+                selected.append(profiles[idx - 1])
+                continue
+            raise ValueError(f"profile number out of range: {token}")
+        matches = [
+            p
+            for p in profiles
+            if token.lower()
+            in {
+                p["uid"].lower(),
+                p["name"].lower(),
+                p["file"].lower(),
+                Path(p["file"]).stem.lower(),
+            }
+        ]
+        if not matches:
+            raise ValueError(f"profile not found: {token}")
+        selected.extend(matches)
+    deduped = []
+    seen = set()
+    for p in selected:
+        if p["uid"] not in seen:
+            seen.add(p["uid"])
+            deduped.append(p)
+    return deduped
+
+
+def parse_interactive_selection(profiles: list[dict]) -> list[str]:
+    while True:
+        try:
+            raw = input("\nSelect profile number(s) to update (e.g. 1,3 or all; 0 to cancel): ").strip()
+        except EOFError:
+            return []
+        if raw in ("0", "q", "quit", "exit"):
+            return []
+        if not raw:
+            print("Nothing selected.")
+            continue
+        tokens = [t for t in re.split(r"[\s,]+", raw) if t]
+        try:
+            select_profiles(profiles, tokens)
+            return tokens
+        except ValueError as exc:
+            print(f"Invalid selection: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Subcommand handlers
+# ---------------------------------------------------------------------------
+
+
+def cmd_list(_args: argparse.Namespace) -> int:
+    profiles = load_profiles()
+    print_profiles(profiles)
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    profiles = load_profiles()
+    if not args.selectors:
+        print_profiles(profiles)
+        if not profiles:
+            return 1
+        selectors = parse_interactive_selection(profiles)
+    else:
+        selectors = args.selectors
+
+    if not selectors:
+        print("Cancelled.")
+        return 0
+
+    try:
+        selected = select_profiles(profiles, selectors)
+    except ValueError as exc:
+        eprint(f"Error: {exc}")
+        return 2
+
+    if not selected:
+        print("No profiles selected.")
+        return 0
+
+    refreshable = [p for p in selected if p["status"] in ("v2ray", "remote", "hybrid")]
+    skipped = [p for p in selected if p["status"] not in ("v2ray", "remote", "hybrid")]
+    for p in skipped:
+        print(f"- Skipping {p['name']}: {status_label(p)}")
+
+    if not refreshable:
+        return 1
+
+    core = find_core()
+    if not core:
+        code, msg = missing_core_error()
+        eprint(msg)
+        return code
+
+    print(f"Using core: {core}")
+    if args.dry_run:
+        print("Dry run enabled: no files will be modified.")
+
+    ok_count = 0
+    failed = 0
+    backup_dir = args.backup_dir.expanduser()
+    for profile in refreshable:
+        if update_profile(profile, core, backup_dir, args.dry_run):
+            ok_count += 1
+        else:
+            failed += 1
+
+    print()
+    print(f"Done: {ok_count} processed, {failed} failed.")
+    if ok_count and not args.dry_run:
+        print(
+            "Reload the updated profile in Clash Verge "
+            "(or switch to another profile and back) to apply it."
+        )
+        if any(p["status"] == "remote" for p in refreshable):
+            print("Note: remote profiles are also updated automatically by Clash Verge.")
+        if any(p["status"] == "hybrid" for p in refreshable):
+            print("Note: hybrid proxy-provider nodes auto-update inside Mihomo.")
+    return 1 if failed else 0
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    if args.mode == "static" and args.no_inspect:
+        eprint("Error: --no-inspect cannot be used with --mode static.")
+        return 2
+
+    raw_url = args.url
+    if not raw_url:
+        if not sys.stdin.isatty():
+            eprint("Error: subscription URL is required.")
+            return 2
+        try:
+            raw_url = input("Subscription URL: ").strip()
+        except EOFError:
+            eprint("Error: cancelled.")
+            return 2
+
+    try:
+        url = validate_url(raw_url, "subscription URL")
+        health_check_url = validate_url(args.health_check_url, "health-check URL")
+    except ValueError as exc:
+        eprint(f"Error: {exc}")
+        return 2
+
+    slug: str | None = None
+    if args.name is not None:
+        slug = slugify(args.name, fallback="")
+        if not slug:
+            eprint(f"Error: invalid profile name (must contain ASCII letters or digits): {args.name!r}")
+            return 2
+
+    include_wireguard = not args.no_wireguard
+    fetched_raw: str | None = None
+    inspected: dict | None = None
+    if not args.no_inspect:
+        ua = args.user_agent or USER_AGENT
+        try:
+            fetched_raw, headers = fetch_url_with_headers(url, user_agent=ua, timeout=30)
+            inspected = inspect_subscription_data(fetched_raw, headers)
+            print_inspection_summary(inspected, url, mode=args.mode, include_wireguard=include_wireguard)
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+            eprint(f"Error: failed to fetch subscription URL: {exc}")
+            if args.mode == "provider":
+                eprint("Tip: check the URL or pass --no-inspect to generate offline.")
+            return 1
+
+    if slug is None:
+        if inspected and inspected.get("title"):
+            slug = slugify(inspected["title"], fallback=slugify(source_host(url)))
+        else:
+            slug = slugify(source_host(url))
+
+    to_stdout = args.output == "-"
+    output_path: Path | None = None
+    if not to_stdout:
+        output_path = Path(args.output).expanduser() if args.output else Path(f"{slug}.yaml")
+        if output_path.exists() and not args.force:
+            eprint(f"Error: output file already exists: {output_path} (use --force to overwrite)")
+            return 1
+
+    wireguard_proxies: list[dict] = []
+    if args.mode == "static":
+        assert fetched_raw is not None
+        try:
+            if is_clash_yaml(fetched_raw):
+                yaml_text = fetched_raw if fetched_raw.endswith("\n") else fetched_raw + "\n"
+            else:
+                yaml_text = convert_subscription(fetched_raw, url)
+        except ValueError as exc:
+            eprint(f"Error: {exc}")
+            return 1
+        interval = None
+    else:
+        if args.interval is not None:
+            interval = args.interval
+        elif inspected and inspected.get("interval"):
+            interval = int(inspected["interval"])
+        else:
+            interval = DEFAULT_INTERVAL
+
+        if include_wireguard and inspected:
+            wireguard_proxies = list(inspected.get("wireguard_proxies") or [])
+
+        exclude_filter = None if args.no_exclude_filter else args.exclude_filter
+        yaml_text = render_provider_profile_yaml(
+            slug=slug,
+            url=url,
+            interval=interval,
+            health_check_url=health_check_url,
+            health_check_interval=args.health_check_interval,
+            filter_regex=args.filter_regex,
+            exclude_filter=exclude_filter,
+            include_udp=not args.no_udp,
+            custom_user_agent=args.user_agent,
+            wireguard_proxies=wireguard_proxies,
+        )
+
+    core = None
+    if not args.no_validate or args.verify_live:
+        core = find_core()
+        if not core:
+            code, msg = missing_core_error()
+            if os.environ.get("CLASH_VERGE_CORE"):
+                eprint(msg)
+                return code
+            if args.verify_live:
+                eprint(
+                    "Error: --verify-live requires a Clash/Mihomo core "
+                    "(verge-mihomo or mihomo; set CLASH_VERGE_CORE to override)."
+                )
+                return 1
+            eprint("Warning: no Clash/Mihomo core found; skipping syntax validation.")
+
+    if core and not args.no_validate:
+        ok, output = validate_yaml_text(core, yaml_text)
+        if not ok:
+            eprint("Error: generated config failed Mihomo validation:")
+            for line in output.splitlines()[-10:]:
+                eprint(f"  {line}")
+            return 1
+        eprint(f"Validated syntax with {core}")
+
+    if core and args.verify_live:
+        if args.mode == "static":
+            eprint("Note: --verify-live only applies to --mode provider (static profile already validated).")
+        else:
+            eprint("Running live proxy-provider verification with Mihomo...")
+            expected_wg_names = [str(p["name"]) for p in wireguard_proxies]
+            ok, proxies, static_proxies, logs = verify_live_provider(
+                core,
+                yaml_text,
+                slug,
+                expected_static_names=expected_wg_names,
+            )
+            if not ok:
+                eprint("Error: live provider verification timed out or failed before loading.")
+                for line in logs.splitlines()[-10:]:
+                    eprint(f"  {line}")
+                return 1
+            eprint(f"Live provider parsed {len(proxies)} node(s):")
+            for proxy in proxies:
+                eprint(f"  - {proxy.get('name')} [{proxy.get('type')}]")
+            if expected_wg_names:
+                eprint(
+                    f"Static WireGuard proxies registered: {len(static_proxies)}/{len(expected_wg_names)}"
+                )
+                for proxy in static_proxies:
+                    eprint(f"  - {proxy.get('name')} [{proxy.get('type')}]")
+                if len(static_proxies) < len(expected_wg_names):
+                    eprint("Warning: not all static WireGuard proxies appeared in Mihomo /proxies.")
+            if not proxies and not static_proxies:
+                eprint(
+                    "Warning: 0 nodes were loaded by Mihomo (check supported protocols "
+                    "or adjust --exclude-filter / --filter)."
+                )
+
+    if to_stdout:
+        sys.stdout.write(yaml_text)
+        return 0
+
+    assert output_path is not None
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(yaml_text, encoding="utf-8")
+    if args.mode == "static":
+        eprint(f"Wrote {output_path} (mode: static, {summary_from_yaml(yaml_text)})")
+        eprint(
+            "Import in Clash Verge Rev: Profiles -> New -> Local -> select this file.\n"
+            "Refresh later with: clash-profiles update"
+        )
+    else:
+        eprint(f"Wrote {output_path} (mode: provider, provider: {slug}, interval: {interval}s)")
+        eprint(
+            "Import in Clash Verge Rev: Profiles -> New -> Local -> select this file.\n"
+            "Provider nodes auto-update in Proxies -> Proxy Providers."
+        )
+        if wireguard_proxies:
+            eprint("Refresh embedded WireGuard nodes later with: clash-profiles update")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI parser
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="clash-profiles",
+        description=(
+            "List, update, and create Clash Verge Rev (Mihomo) profiles. "
+            "Running with no subcommand defaults to interactive 'update'."
+        ),
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    p_list = subparsers.add_parser("list", help="list discovered Clash Verge profiles")
+    p_list.set_defaults(func=cmd_list)
+
+    p_update = subparsers.add_parser(
+        "update",
+        help="refresh static V2Ray, remote, or hybrid proxy-provider WireGuard profiles",
+    )
+    p_update.add_argument(
+        "selectors",
+        nargs="*",
+        metavar="SELECTOR",
+        help="profile numbers, uid, name, file, or 'all' (interactive prompt if omitted)",
+    )
+    p_update.add_argument("--dry-run", action="store_true", help="validate without replacing files")
+    p_update.add_argument(
+        "--backup-dir",
+        type=Path,
+        default=DEFAULT_BACKUP_DIR,
+        help=f"backup directory (default: {DEFAULT_BACKUP_DIR})",
+    )
+    p_update.set_defaults(func=cmd_update)
+
+    p_create = subparsers.add_parser(
+        "create",
+        help="generate a new local Clash Verge Rev YAML profile from a subscription URL",
+    )
+    p_create.add_argument(
+        "url",
+        nargs="?",
+        help="subscription URL (http:// or https://); prompted interactively if omitted",
+    )
+    p_create.add_argument(
+        "-n",
+        "--name",
+        help="provider key and default filename slug (auto-derived from title/host if omitted)",
+    )
+    p_create.add_argument(
+        "-o",
+        "--output",
+        help="output YAML path, or '-' for stdout (default: ./<name>.yaml)",
+    )
+    p_create.add_argument("-f", "--force", action="store_true", help="overwrite existing output file")
+    p_create.add_argument(
+        "--mode",
+        choices=("provider", "static"),
+        default="provider",
+        help=(
+            "profile mode: 'provider' (default, hybrid proxy-providers + optional static WireGuard) "
+            "or 'static' (full URI-to-YAML conversion)"
+        ),
+    )
+    p_create.add_argument(
+        "--interval",
+        type=positive_int,
+        help=(
+            f"provider auto-update interval in seconds "
+            f"(default: server profile-update-interval or {DEFAULT_INTERVAL})"
+        ),
+    )
+    p_create.add_argument(
+        "--health-check-url",
+        default=DEFAULT_HEALTH_CHECK_URL,
+        help=f"health-check and Auto url-test URL (default: {DEFAULT_HEALTH_CHECK_URL})",
+    )
+    p_create.add_argument(
+        "--health-check-interval",
+        type=positive_int,
+        default=DEFAULT_HEALTH_CHECK_INTERVAL,
+        help=f"health-check interval in seconds (default: {DEFAULT_HEALTH_CHECK_INTERVAL})",
+    )
+    p_create.add_argument(
+        "--filter",
+        dest="filter_regex",
+        help="optional Mihomo regex filter to keep only matching node names",
+    )
+    p_create.add_argument(
+        "--exclude-filter",
+        default=DEFAULT_EXCLUDE_FILTER,
+        help=f"Mihomo regex to exclude status/banner nodes (default: {DEFAULT_EXCLUDE_FILTER})",
+    )
+    p_create.add_argument(
+        "--no-exclude-filter",
+        action="store_true",
+        help="omit exclude-filter from generated provider YAML",
+    )
+    p_create.add_argument("--no-udp", action="store_true", help="omit override.udp: true")
+    p_create.add_argument(
+        "--no-wireguard",
+        action="store_true",
+        help="do not embed wireguard:// entries as static proxies in provider mode",
+    )
+    p_create.add_argument(
+        "--user-agent",
+        help="custom User-Agent for fetching and for Mihomo's proxy-provider header",
+    )
+    p_create.add_argument(
+        "--no-inspect",
+        action="store_true",
+        help="skip fetching the URL before generating provider YAML (offline mode)",
+    )
+    p_create.add_argument(
+        "--no-validate",
+        action="store_true",
+        help="skip verge-mihomo/mihomo -t syntax validation",
+    )
+    p_create.add_argument(
+        "--verify-live",
+        action="store_true",
+        help="start a temporary Mihomo core to verify live provider & WireGuard node parsing",
+    )
+    p_create.set_defaults(func=cmd_create)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv:
+        raw_argv = ["update"]
+    args = parser.parse_args(raw_argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
