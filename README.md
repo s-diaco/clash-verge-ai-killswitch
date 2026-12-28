@@ -163,7 +163,7 @@ Instead of hardcoding one profile path, the script reads Clash Verge's `profiles
 - macOS or Linux (with Clash Verge Rev installed)
 - Python 3 (3.9+)
 - PyYAML:
-  - **macOS:** `python3 -m pip install --user pyyaml` (or run inside a virtualenv / via `uv run update-clash-profiles` if Homebrew Python enforces PEP 668 `externally-managed-environment`)
+  - **macOS:** If [`uv`](https://docs.astral.sh/uv/) is installed, `update-clash-profiles` automatically bootstraps PyYAML via `uv run --script` (no global install needed); otherwise install with `python3 -m pip install --user pyyaml` or inside a virtualenv (if Homebrew Python enforces PEP 668 `externally-managed-environment`)
   - **Debian / Ubuntu:** `sudo apt install python3-yaml` (or `python3 -m pip install --user pyyaml`)
 - Clash Verge Rev installed with a `verge-mihomo` (or `mihomo`) core available (auto-detected from `/Applications/Clash Verge.app` on macOS, `/usr/bin/verge-mihomo` on Linux, or `PATH` / Homebrew)
 - `verge-mihomo` validation uses Clash Verge's app data directory for GeoIP/GeoSite data
@@ -182,7 +182,7 @@ Make sure `~/.local/bin` is in your `PATH`. On macOS (`zsh`), it is not included
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 ```
 
-If you have [`uv`](https://docs.astral.sh/uv/) installed, you can also run `uv run update-clash-profiles` directly without installing PyYAML globally.
+If you have [`uv`](https://docs.astral.sh/uv/) installed, running `update-clash-profiles` directly automatically uses `uv run --quiet --script` when PyYAML is not installed in `python3`. You can also invoke `uv run --script ./update-clash-profiles` directly (`--script` is required by `uv` because the file has no `.py` extension).
 
 ### Usage
 

@@ -36,16 +36,46 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+def _find_uv() -> str | None:
+    candidates = (
+        os.environ.get("UV"),
+        shutil.which("uv"),
+        str(Path.home() / ".local" / "bin" / "uv"),
+        str(Path.home() / ".cargo" / "bin" / "uv"),
+        "/opt/homebrew/bin/uv",
+        "/usr/local/bin/uv",
+    )
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 try:
     import yaml
 except ImportError:
+    if __name__ == "__main__" and not os.environ.get("_UPDATE_CLASH_PROFILES_REEXEC"):
+        uv_bin = _find_uv()
+        script_file = Path(__file__).resolve()
+        if uv_bin and script_file.is_file():
+            os.environ["_UPDATE_CLASH_PROFILES_REEXEC"] = "1"
+            try:
+                os.execv(
+                    uv_bin,
+                    [uv_bin, "run", "--quiet", "--script", str(script_file), *sys.argv[1:]],
+                )
+            except OSError:
+                pass
     if sys.platform == "darwin":
         hint = (
             "install with 'python3 -m pip install --user pyyaml', "
-            "a virtualenv, or 'uv run update-clash-profiles'"
+            "a virtualenv, or 'uv run --script <path-to-update-clash-profiles>'"
         )
     else:
-        hint = "install 'python3-yaml' or 'python3 -m pip install --user pyyaml'"
+        hint = (
+            "install 'python3-yaml', 'python3 -m pip install --user pyyaml', "
+            "or 'uv run --script <path-to-update-clash-profiles>'"
+        )
     print(f"Error: PyYAML is required ({hint}).", file=sys.stderr)
     sys.exit(1)
 
