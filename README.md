@@ -128,7 +128,7 @@ If you need protection that survives quitting or crashing Clash Verge, pair this
 
 ## update-clash-profiles
 
-A small Python CLI for listing and updating **Clash Verge Rev** profiles from their subscription sources.
+A cross-platform (**macOS + Linux**) Python CLI for listing and updating **Clash Verge Rev** profiles from their subscription sources.
 
 It is designed for setups where several profiles live in Clash Verge's profile directory, including:
 
@@ -160,10 +160,12 @@ Instead of hardcoding one profile path, the script reads Clash Verge's `profiles
 
 ### Requirements
 
-- Linux (tested with Clash Verge Rev 2.6.0 on Ubuntu/Linux)
-- Python 3
-- PyYAML (`python3-yaml` on Debian/Ubuntu)
-- Clash Verge Rev installed with a `verge-mihomo` or `mihomo` core available
+- macOS or Linux (with Clash Verge Rev installed)
+- Python 3 (3.9+)
+- PyYAML:
+  - **macOS:** `python3 -m pip install --user pyyaml` (or run inside a virtualenv / via `uv run update-clash-profiles` if Homebrew Python enforces PEP 668 `externally-managed-environment`)
+  - **Debian / Ubuntu:** `sudo apt install python3-yaml` (or `python3 -m pip install --user pyyaml`)
+- Clash Verge Rev installed with a `verge-mihomo` (or `mihomo`) core available (auto-detected from `/Applications/Clash Verge.app` on macOS, `/usr/bin/verge-mihomo` on Linux, or `PATH` / Homebrew)
 - `verge-mihomo` validation uses Clash Verge's app data directory for GeoIP/GeoSite data
 
 ### Installation
@@ -174,7 +176,13 @@ cp update-clash-profiles ~/.local/bin/
 chmod +x ~/.local/bin/update-clash-profiles
 ```
 
-Make sure `~/.local/bin` is in your `PATH`.
+Make sure `~/.local/bin` is in your `PATH`. On macOS (`zsh`), it is not included by default:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+```
+
+If you have [`uv`](https://docs.astral.sh/uv/) installed, you can also run `uv run update-clash-profiles` directly without installing PyYAML globally.
 
 ### Usage
 
@@ -231,11 +239,10 @@ Reload the profile in Clash Verge (or switch to another profile and back) so the
 
 ### Profile Discovery
 
-The script reads:
+The script reads `profiles.yaml` from the platform default Clash Verge Rev app data directory:
 
-```text
-~/.local/share/io.github.clash-verge-rev.clash-verge-rev/profiles.yaml
-```
+- **macOS:** `~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/profiles.yaml`
+- **Linux:** `~/.local/share/io.github.clash-verge-rev.clash-verge-rev/profiles.yaml` (or `$XDG_DATA_HOME/io.github.clash-verge-rev.clash-verge-rev/profiles.yaml` if `XDG_DATA_HOME` is set)
 
 Only items with `type: local` or `type: remote` are listed. Items backed by the same profile directory — including `merge`, `script`, `rules`, `proxies`, and `groups` entries — are ignored.
 
@@ -281,6 +288,8 @@ Before replacing any profile, the script runs:
 verge-mihomo -t -d <clash-verge-app-dir> -f <temporary-profile.yaml>
 ```
 
+On macOS, the script auto-detects the bundled core inside `/Applications/Clash Verge.app/Contents/MacOS/` (or `~/Applications/Clash Verge.app/Contents/MacOS/`, falling back to `PATH` and Homebrew) and respects `clash_core` from `verge.yaml` (`verge-mihomo` / `verge-mihomo-alpha`).
+
 If validation fails, the original file is left untouched.
 
 Backups are stored in:
@@ -301,9 +310,9 @@ Environment variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `CLASH_VERGE_DIR` | `~/.local/share/io.github.clash-verge-rev.clash-verge-rev` | Clash Verge app data directory |
+| `CLASH_VERGE_DIR` | **macOS:** `~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev`<br>**Linux:** `~/.local/share/io.github.clash-verge-rev.clash-verge-rev` (or `$XDG_DATA_HOME/...`) | Clash Verge app data directory |
 | `CLASH_PROFILE_BACKUP_DIR` | `~/.config/clash-verge-profile-updater/backups` | Backup output directory |
-| `CLASH_VERGE_CORE` | auto-detected | Explicit path to `verge-mihomo` / `mihomo` core |
+| `CLASH_VERGE_CORE` | auto-detected | Explicit path to `verge-mihomo` / `mihomo` core (overrides auto-detection across macOS app bundle, Linux `/usr/bin`, `PATH`, and Homebrew) |
 
 CLI option:
 
