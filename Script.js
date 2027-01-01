@@ -49,6 +49,14 @@ function main(config, profileName) {
 
   // 4. Collect all valid outbound proxy names and proxy-provider names (never include DIRECT/REJECT)
   const rawProxies = Array.isArray(config.proxies) ? config.proxies : [];
+  // Sanitize dummy banner proxies whose `server` is a date (e.g. '1405-10-12'),
+  // which Clash Verge re-serializes unquoted and Mihomo rejects as time.Time.
+  const dateLikeServerRe = /^\d{4}-\d{1,2}-\d{1,2}(?:[T\s].*)?$/;
+  for (const p of rawProxies) {
+    if (p && typeof p.server === "string" && dateLikeServerRe.test(p.server.trim())) {
+      p.server = "127.0.0.1";
+    }
+  }
   const seenProxies = new Set();
   const proxyNames = [];
   for (const p of rawProxies) {
