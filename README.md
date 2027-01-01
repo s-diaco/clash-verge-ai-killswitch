@@ -333,3 +333,114 @@ If validation fails, the original file is left untouched. Backups are stored in:
 - `0` — success
 - `1` — one or more updates failed, or no refreshable profiles were selected
 - `2` — invalid arguments, selection, or configuration error
+
+---
+
+## clash-ai-bench
+
+A cross-platform (**macOS + Linux**) Python CLI for benchmarking **cold-start TLS handshake latency**, **warm keep-alive TTFB**, and **reachability** against **Antigravity** (Google Cloud Code) and **Claude Desktop / Claude Code** endpoints across one or more local proxy ports.
+
+It complements `Script.js`: `AI-Auto` and generated profiles health-check against `https://www.gstatic.com/generate_204`, which can pass even when an AI endpoint experiences high handshake latency, broken keep-alive, or region/IP blocks.
+
+Each probe passes the target URL twice to a single `curl` process so the first request opens a fresh TCP/TLS connection (cold) and the second reuses it over HTTP keep-alive (warm). No OAuth token or API key is required; HTTP `401`/`403`/`404`/`405` confirms the route reached the endpoint.
+
+### Requirements
+
+- Python 3 (3.9+, standard library only — no pip packages required)
+- `curl` available on `PATH`
+
+### Installation
+
+```bash
+mkdir -p ~/.local/bin
+cp clash-ai-bench ~/.local/bin/
+chmod +x ~/.local/bin/clash-ai-bench
+```
+
+### Usage
+
+```bash
+# Auto-detect listening local proxy ports (Clash Verge mixed-port, 7897, 7890, 1080, 10808, 10809)
+# and probe default presets (antigravity + core claude)
+clash-ai-bench
+
+# Test only Claude Desktop / Claude Code core endpoints (5 runs per route)
+clash-ai-bench -t claude --runs 5
+
+# Test the extended Claude Desktop endpoint set
+clash-ai-bench -t claude-full -p "Clash=http://127.0.0.1:7897"
+
+# Test only Antigravity endpoints across explicit proxy routes
+clash-ai-bench -t antigravity \
+  -p "SOCKS 1080=socks5h://127.0.0.1:1080" \
+  -p "SOCKS 10808=socks5h://127.0.0.1:10808"
+
+# Probe custom URL(s) and include the unproxied system/TUN route
+clash-ai-bench -u https://api.anthropic.com/v1/messages --include-system
+
+# Save or append aggregated medians to CSV (e.g., via cron)
+clash-ai-bench --runs 5 --csv results.csv
+clash-ai-bench --runs 5 --csv results.csv --append
+
+# Emit machine-readable JSON to stdout
+clash-ai-bench -t claude --json
+
+# List built-in target presets and URLs
+clash-ai-bench --list-targets
+```
+
+### Target Presets
+
+| Preset | Endpoints |
+|---|---|
+| `antigravity` | `daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`, `cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels` |
+| `claude` | `api.anthropic.com/v1/models`, `claude.ai/`, `platform.claude.com/` |
+| `claude-full` | All `claude` endpoints plus `downloads.claude.ai/`, `assets-proxy.anthropic.com/`, `mcp-proxy.anthropic.com/`, `bridge.claudeusercontent.com/` |
+| `all` *(default)* | `antigravity` + `claude` |
+
+### Notes & Caveats
+
+- **Cloudflare challenges (`403 (CF)`):** `claude.ai` sits behind Cloudflare, so plain `curl` often receives HTTP `403` with `cf-mitigated: challenge` even on working proxies. `clash-ai-bench` annotates those responses as `403 (CF)` (`status_note: cf_challenge` in CSV/JSON) to distinguish them from network errors or non-Cloudflare rejections. On `api.anthropic.com`, `401`/`405` confirms clean reachability, while `403` often signals a region/IP block.
+- **SOCKS5 DNS leaks:** Always prefer `socks5h://` over `socks5://` so DNS resolves on the proxy side instead of leaking locally. `clash-ai-bench` warns on `stderr` if `socks5://` is passed.
+- **Unproxied route (`--include-system` / `--include-direct`):** Disabled by default. When Clash Verge TUN mode is active, an unproxied `curl` is not truly direct—because it does not match the AI process rules in `Script.js`, it routes through `MATCH,PROXY`. When TUN mode is off, unproxied probes contact the AI hosts directly from your local interface.
+- **Proxy credentials:** Passwords in proxy URLs (`scheme://user:pass@host:port`) are masked as `***` in console notes, CSV, and JSON output.
+
+### Output Columns
+
+| Column | Meaning |
+|---|---|
+| `Route` | Friendly route label (auto-detected or from `--proxy`) |
+| `Service` | Preset service (`antigravity`, `claude`, or `custom`) |
+| `Host` | Target hostname (and port, for non-default custom URLs) |
+| `HTTP` | Modal cold HTTP status code, annotated with `(CF)` for Cloudflare challenges, `(ok/total)` on partial failures, or `ERR(<code>)` when all runs fail |
+| `ColdTLS` | Median cumulative ms for DNS + proxy tunnel + TCP + TLS handshake (`-` for plain `http://` URLs) |
+| `ColdTTFB` | Median cumulative ms from request start to first byte (cold) |
+| `WarmTTFB` | Median ms to first byte on the second keep-alive request |
+| `Reused` | `yes` if all warm requests reused the connection (`num_connects == 0`), `no` if none did, `ok/total` if mixed, or `-` if no warm request succeeded |
+
+### Options & Environment Variables
+
+| Option | Default | Description |
+|---|---|---|
+| `-t`, `--target` | `all` *(unless `--url` is set)* | Target preset(s): `all`, `antigravity`, `claude`, `claude-full` (repeatable or comma-separated) |
+| `-u`, `--url` | unset | Custom `http://` or `https://` URL to probe (repeatable) |
+| `-p`, `--proxy` | auto-detected | Proxy route `[LABEL=]URL`, `system`, or `direct` (repeatable) |
+| `--include-system`, `--include-direct` | off | Also probe without explicit proxy flags (`--noproxy '*'`) |
+| `-r`, `--runs` | `3` | Cold+warm probe pairs per route/target |
+| `--timeout` | `15` | Per-`curl`-invocation max duration in seconds |
+| `--csv` | unset | Write aggregated rows to a CSV file |
+| `--append` | off | Append to `--csv` (writes header only when the file is new or empty) |
+| `--json` | off | Print aggregated results as JSON to `stdout` |
+| `--list-targets` | off | Print built-in presets and exit |
+| `-q`, `--quiet` | off | Suppress progress output on `stderr` |
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CLASH_AI_BENCH_PROXIES` | unset | Comma-separated default proxy route specs when `-p`/`--proxy` is not passed |
+| `CLASH_VERGE_DIR` | platform default | Clash Verge app data directory used to detect `mixed-port` (`clash-verge.yaml` / `config.yaml` / `verge.yaml`) |
+
+### Exit Codes
+
+- `0` — every route/target pair received at least one HTTP response
+- `1` — one or more route/target pairs failed all runs
+- `2` — invalid arguments, missing `curl`, or no proxy route detected

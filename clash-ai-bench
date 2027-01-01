@@ -1,0 +1,947 @@
+#!/usr/bin/env python3
+"""Benchmark proxy latency, TLS handshake, and reachability for AI endpoints.
+
+Measures cold-start TLS handshake time and warm keep-alive TTFB (Time to First
+Byte) against Antigravity (Google Cloud Code) and Claude Desktop / Claude Code
+endpoints across one or more local proxy ports or explicit proxy URLs.
+
+Requirements:
+    - Python 3.9+ (standard library only; no pip packages required)
+    - curl available on PATH
+
+How it works:
+    Each probe passes the target URL twice to a single ``curl`` process.
+    ``curl`` opens a fresh TCP/TLS connection for the first request (cold) and
+    attempts to reuse that connection via HTTP keep-alive for the second
+    request (warm). No OAuth token or API key is required: an HTTP 401/403/404/
+    405 response confirms the route reached the backend cleanly. Cloudflare bot
+    challenges on web origins (such as ``claude.ai``) are annotated as
+    ``(CF)`` when the ``cf-mitigated: challenge`` response header is present.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import csv
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+
+APP_DATA_NAME = "io.github.clash-verge-rev.clash-verge-rev"
+
+ALLOWED_PROXY_SCHEMES = {"http", "https", "socks4", "socks4a", "socks5", "socks5h"}
+ALLOWED_URL_SCHEMES = {"http", "https"}
+
+DEFAULT_RUNS = 3
+DEFAULT_TIMEOUT = 15.0
+
+AUTO_DETECT_CANDIDATES: list[tuple[str, str, int]] = [
+    ("Clash HTTP 7897", "http", 7897),
+    ("HTTP 7890", "http", 7890),
+    ("SOCKS 1080", "socks5h", 1080),
+    ("SOCKS 10808", "socks5h", 10808),
+    ("HTTP 10809", "http", 10809),
+]
+
+CURL_ERROR_LABELS: dict[int, str] = {
+    6: "DNS resolution failed",
+    7: "Connection refused",
+    28: "Timeout",
+    35: "TLS handshake failed",
+    52: "Empty reply",
+    56: "Connection reset",
+    60: "TLS certificate error",
+    97: "Proxy handshake failed",
+}
+
+WRITE_OUT = (
+    json.dumps(
+        {
+            "http_code": "%{http_code}",
+            "reused": "%{num_connects}",
+            "dns": "%{time_namelookup}",
+            "tcp": "%{time_connect}",
+            "tls": "%{time_appconnect}",
+            "ttfb": "%{time_starttransfer}",
+            "total": "%{time_total}",
+        }
+    )
+    + "\n"
+)
+
+CSV_FIELDNAMES = [
+    "timestamp_utc",
+    "route",
+    "proxy",
+    "service",
+    "host",
+    "path",
+    "http_status",
+    "status_note",
+    "samples_ok",
+    "samples_total",
+    "cold_dns_ms",
+    "cold_tcp_ms",
+    "cold_tls_ms",
+    "cold_ttfb_ms",
+    "cold_total_ms",
+    "warm_ttfb_ms",
+    "warm_total_ms",
+    "reused",
+    "error",
+]
+
+
+@dataclass(frozen=True)
+class Target:
+    service: str
+    host: str
+    path: str
+    note: str = ""
+    scheme: str = "https"
+
+    @property
+    def url(self) -> str:
+        return f"{self.scheme}://{self.host}{self.path}"
+
+
+@dataclass(frozen=True)
+class Route:
+    label: str
+    proxy: str | None  # None = unproxied system/TUN route
+
+
+ANTIGRAVITY_TARGETS: list[Target] = [
+    Target(
+        service="antigravity",
+        host="daily-cloudcode-pa.googleapis.com",
+        path="/v1internal:fetchAvailableModels",
+        note="Antigravity daily Cloud Code endpoint",
+    ),
+    Target(
+        service="antigravity",
+        host="cloudcode-pa.googleapis.com",
+        path="/v1internal:fetchAvailableModels",
+        note="Antigravity Cloud Code endpoint",
+    ),
+]
+
+CLAUDE_CORE_TARGETS: list[Target] = [
+    Target(
+        service="claude",
+        host="api.anthropic.com",
+        path="/v1/models",
+        note="Claude API / Code tab (401/405 = reachable; 403 = often region/IP blocked)",
+    ),
+    Target(
+        service="claude",
+        host="claude.ai",
+        path="/",
+        note="Claude Desktop UI & chat (Cloudflare-fronted; curl often gets 403 (CF))",
+    ),
+    Target(
+        service="claude",
+        host="platform.claude.com",
+        path="/",
+        note="Claude OAuth token exchange & sign-in",
+    ),
+]
+
+CLAUDE_EXTENDED_TARGETS: list[Target] = [
+    Target(
+        service="claude",
+        host="downloads.claude.ai",
+        path="/",
+        note="Claude Desktop updates, VM bundle, CLI binary, model catalog",
+    ),
+    Target(
+        service="claude",
+        host="assets-proxy.anthropic.com",
+        path="/",
+        note="Claude Desktop frontend assets CDN",
+    ),
+    Target(
+        service="claude",
+        host="mcp-proxy.anthropic.com",
+        path="/",
+        note="Hosted claude.ai MCP connector proxy",
+    ),
+    Target(
+        service="claude",
+        host="bridge.claudeusercontent.com",
+        path="/",
+        note="Chrome / Cowork / Remote Tools WebSocket bridge",
+    ),
+]
+
+TARGET_PRESETS: dict[str, list[Target]] = {
+    "antigravity": ANTIGRAVITY_TARGETS,
+    "claude": CLAUDE_CORE_TARGETS,
+    "claude-full": [*CLAUDE_CORE_TARGETS, *CLAUDE_EXTENDED_TARGETS],
+    "all": [*ANTIGRAVITY_TARGETS, *CLAUDE_CORE_TARGETS],
+}
+
+
+# ---------------------------------------------------------------------------
+# General helpers & Clash Verge discovery
+# ---------------------------------------------------------------------------
+
+
+def eprint(*args: object) -> None:
+    print(*args, file=sys.stderr)
+
+
+def default_app_dir() -> Path:
+    env_dir = os.environ.get("CLASH_VERGE_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_DATA_NAME
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")
+    if xdg_data_home:
+        return Path(xdg_data_home).expanduser() / APP_DATA_NAME
+    return Path.home() / ".local" / "share" / APP_DATA_NAME
+
+
+def _extract_port(path: Path, pattern: str) -> int | None:
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(pattern, text, re.MULTILINE)
+    if not match:
+        return None
+    try:
+        port = int(match.group(1))
+    except ValueError:
+        return None
+    if 1 <= port <= 65535:
+        return port
+    return None
+
+
+def detect_clash_mixed_port() -> int | None:
+    app_dir = default_app_dir()
+    for filename in ("clash-verge.yaml", "config.yaml"):
+        port = _extract_port(app_dir / filename, r"^\s*mixed-port:\s*(\d+)\b")
+        if port is not None:
+            return port
+    return _extract_port(app_dir / "verge.yaml", r"^\s*verge_mixed_port:\s*(\d+)\b")
+
+
+def is_tcp_listening(host: str, port: int, timeout: float = 0.15) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def mask_proxy_url(proxy: str | None) -> str:
+    if proxy is None:
+        return "system"
+    parsed = urllib.parse.urlsplit(proxy)
+    if parsed.password is None:
+        return proxy
+    username = parsed.username or ""
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{username}:***@{host}"
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _auto_label_proxy(proxy_url: str) -> str:
+    parsed = urllib.parse.urlsplit(proxy_url)
+    scheme = parsed.scheme.upper()
+    if parsed.port is not None:
+        return f"{scheme} {parsed.port}"
+    return f"{scheme} {parsed.hostname or proxy_url}"
+
+
+def _validate_proxy_url(proxy_url: str) -> str:
+    parsed = urllib.parse.urlsplit(proxy_url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ALLOWED_PROXY_SCHEMES:
+        allowed = ", ".join(sorted(ALLOWED_PROXY_SCHEMES))
+        raise ValueError(f"Unsupported proxy scheme in '{proxy_url}' (allowed: {allowed})")
+    if not parsed.hostname:
+        raise ValueError(f"Proxy URL is missing a hostname: '{proxy_url}'")
+    if scheme == "socks5":
+        eprint(
+            f"Warning: '{mask_proxy_url(proxy_url)}' uses socks5:// which resolves DNS locally; "
+            "prefer socks5h:// to resolve DNS on the proxy side."
+        )
+    return proxy_url
+
+
+def parse_route_spec(spec: str) -> Route:
+    raw = spec.strip()
+    if not raw:
+        raise ValueError("Empty proxy specification")
+    if raw.lower() in {"direct", "system"}:
+        return Route(label="System (TUN/Direct)", proxy=None)
+
+    scheme_pos = raw.find("://")
+    eq_pos = raw.find("=")
+    if eq_pos != -1 and (scheme_pos == -1 or eq_pos < scheme_pos):
+        label, proxy_raw = raw.split("=", 1)
+        label = label.strip()
+        proxy_raw = proxy_raw.strip()
+        if not label:
+            raise ValueError(f"Empty route label in '{spec}'")
+        if not proxy_raw:
+            raise ValueError(f"Empty proxy URL in '{spec}'")
+        if proxy_raw.lower() in {"direct", "system", "none"}:
+            return Route(label=label, proxy=None)
+        return Route(label=label, proxy=_validate_proxy_url(proxy_raw))
+
+    proxy_url = _validate_proxy_url(raw)
+    return Route(label=_auto_label_proxy(proxy_url), proxy=proxy_url)
+
+
+def discover_routes(
+    explicit_proxies: list[str] | None,
+    include_system: bool,
+) -> tuple[list[Route], list[str]]:
+    """Return (routes, checked_descriptions)."""
+    routes: list[Route] = []
+    checked: list[str] = []
+
+    if explicit_proxies:
+        for spec in explicit_proxies:
+            routes.append(parse_route_spec(spec))
+    else:
+        env_proxies = os.environ.get("CLASH_AI_BENCH_PROXIES", "").strip()
+        if env_proxies:
+            for item in env_proxies.split(","):
+                item = item.strip()
+                if item:
+                    routes.append(parse_route_spec(item))
+        else:
+            candidates: list[tuple[str, str, int]] = []
+            detected_port = detect_clash_mixed_port()
+            if detected_port is not None:
+                candidates.append((f"Clash HTTP {detected_port}", "http", detected_port))
+            candidates.extend(AUTO_DETECT_CANDIDATES)
+
+            seen_ports: set[int] = set()
+            for label, scheme, port in candidates:
+                if port in seen_ports:
+                    continue
+                seen_ports.add(port)
+                url = f"{scheme}://127.0.0.1:{port}"
+                checked.append(f"{label} ({url})")
+                if is_tcp_listening("127.0.0.1", port):
+                    routes.append(Route(label=label, proxy=url))
+
+    if include_system and not any(route.proxy is None for route in routes):
+        routes.append(Route(label="System (TUN/Direct)", proxy=None))
+
+    return routes, checked
+
+
+def parse_custom_url(raw_url: str) -> Target:
+    cleaned = raw_url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ALLOWED_URL_SCHEMES:
+        raise ValueError(f"Unsupported URL scheme in '{raw_url}' (expected http:// or https://)")
+    if not parsed.hostname or not parsed.netloc:
+        raise ValueError(f"Custom URL is missing a hostname: '{raw_url}'")
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return Target(service="custom", host=parsed.netloc, path=path, scheme=scheme, note="Custom URL")
+
+
+def resolve_targets(
+    raw_targets: list[str] | None,
+    raw_urls: list[str] | None,
+) -> list[Target]:
+    selected: list[Target] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add_target(target: Target) -> None:
+        key = (target.scheme, target.host, target.path)
+        if key not in seen:
+            seen.add(key)
+            selected.append(target)
+
+    preset_names: list[str] = []
+    if raw_targets:
+        for entry in raw_targets:
+            for item in entry.split(","):
+                name = item.strip().lower()
+                if not name:
+                    continue
+                if name not in TARGET_PRESETS:
+                    valid = ", ".join(TARGET_PRESETS.keys())
+                    raise ValueError(f"Unknown target preset '{name}' (valid: {valid})")
+                preset_names.append(name)
+    elif not raw_urls:
+        preset_names.append("all")
+
+    for name in preset_names:
+        for target in TARGET_PRESETS[name]:
+            add_target(target)
+
+    if raw_urls:
+        for raw_url in raw_urls:
+            add_target(parse_custom_url(raw_url))
+
+    if not selected:
+        raise ValueError("No targets selected")
+    return selected
+
+
+# ---------------------------------------------------------------------------
+# Probing & aggregation
+# ---------------------------------------------------------------------------
+
+
+def _detect_cf_challenge(header_bytes: bytes) -> bool:
+    text = header_bytes.decode("latin-1", errors="replace")
+    blocks = re.split(r"\r?\n\r?\n", text)
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        status_line = lines[0]
+        if not status_line.upper().startswith("HTTP/"):
+            continue
+        if re.match(r"^HTTP/\S+\s+200\s+Connection\s+established\b", status_line, re.IGNORECASE):
+            continue
+        status_match = re.match(r"^HTTP/\S+\s+(\d{3})\b", status_line)
+        if status_match and 100 <= int(status_match.group(1)) < 200:
+            continue
+        for header_line in lines[1:]:
+            if ":" not in header_line:
+                continue
+            name, value = header_line.split(":", 1)
+            if name.strip().lower() == "cf-mitigated" and "challenge" in value.strip().lower():
+                return True
+        return False
+    return False
+
+
+def _to_int(value: object) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def _to_ms(value: object) -> float:
+    try:
+        return float(str(value).strip()) * 1000.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def run_probe(route: Route, target: Target, timeout: float) -> dict[str, object]:
+    with tempfile.NamedTemporaryFile(prefix="clash-ai-bench-", suffix=".hdr", delete=False) as tmp:
+        hdr_path = Path(tmp.name)
+
+    cmd = [
+        "curl",
+        "-sS",
+        "--max-time",
+        str(timeout),
+        "--dump-header",
+        str(hdr_path),
+        "--write-out",
+        WRITE_OUT,
+    ]
+    if route.proxy is None:
+        cmd.extend(["--noproxy", "*"])
+    else:
+        cmd.extend(["--proxy", route.proxy])
+    # Pass -o os.devnull BEFORE EACH URL so curl never writes the 2nd body to stdout.
+    cmd.extend(["-o", os.devnull, target.url, "-o", os.devnull, target.url])
+
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout * 2.0 + 5.0,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "error_code": 28,
+            "error": "Timeout",
+            "cf_challenge": False,
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "error_code": -1,
+            "error": str(exc),
+            "cf_challenge": False,
+        }
+    finally:
+        try:
+            header_bytes = hdr_path.read_bytes()
+        except OSError:
+            header_bytes = b""
+        try:
+            hdr_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    parsed_lines: list[dict[str, object]] = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            parsed_lines.append(data)
+
+    cold = parsed_lines[0] if len(parsed_lines) >= 1 else None
+    warm = parsed_lines[1] if len(parsed_lines) >= 2 else None
+
+    cold_code = _to_int(cold.get("http_code")) if cold else 0
+    if cold_code <= 0:
+        err_code = proc.returncode
+        err_msg = CURL_ERROR_LABELS.get(err_code)
+        if not err_msg:
+            stderr_line = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else ""
+            err_msg = stderr_line or f"curl exit {err_code}"
+        return {
+            "ok": False,
+            "error_code": err_code,
+            "error": err_msg,
+            "cf_challenge": False,
+        }
+
+    warm_code = _to_int(warm.get("http_code")) if warm else 0
+    warm_ok = warm is not None and warm_code > 0
+    warm_reused = warm_ok and _to_int(warm.get("reused")) == 0
+
+    return {
+        "ok": True,
+        "http_code": cold_code,
+        "cf_challenge": _detect_cf_challenge(header_bytes),
+        "cold_dns_ms": _to_ms(cold.get("dns")),
+        "cold_tcp_ms": _to_ms(cold.get("tcp")),
+        "cold_tls_ms": _to_ms(cold.get("tls")) if target.scheme == "https" else None,
+        "cold_ttfb_ms": _to_ms(cold.get("ttfb")),
+        "cold_total_ms": _to_ms(cold.get("total")),
+        "warm_ok": warm_ok,
+        "warm_reused": warm_reused,
+        "warm_ttfb_ms": _to_ms(warm.get("ttfb")) if warm_ok else None,
+        "warm_total_ms": _to_ms(warm.get("total")) if warm_ok else None,
+    }
+
+
+def _median_or_none(values: list[float]) -> float | None:
+    if not values:
+        return None
+    return round(float(statistics.median(values)), 1)
+
+
+def aggregate_results(
+    route: Route,
+    target: Target,
+    samples: list[dict[str, object]],
+    timestamp_utc: str,
+) -> dict[str, object]:
+    total = len(samples)
+    ok_samples = [s for s in samples if s.get("ok")]
+    failed_samples = [s for s in samples if not s.get("ok")]
+    samples_ok = len(ok_samples)
+
+    if samples_ok == 0:
+        err_codes = Counter(int(s.get("error_code", 0)) for s in failed_samples)
+        top_code = err_codes.most_common(1)[0][0] if err_codes else 0
+        top_err = next(
+            (str(s.get("error", "")) for s in failed_samples if int(s.get("error_code", 0)) == top_code),
+            "Failed",
+        )
+        return {
+            "timestamp_utc": timestamp_utc,
+            "route": route.label,
+            "proxy": mask_proxy_url(route.proxy),
+            "service": target.service,
+            "host": target.host,
+            "path": target.path,
+            "http_status": 0,
+            "status_note": "",
+            "samples_ok": 0,
+            "samples_total": total,
+            "cold_dns_ms": None,
+            "cold_tcp_ms": None,
+            "cold_tls_ms": None,
+            "cold_ttfb_ms": None,
+            "cold_total_ms": None,
+            "warm_ttfb_ms": None,
+            "warm_total_ms": None,
+            "reused": "-",
+            "error": top_err,
+            "_http_display": f"ERR({top_code})" if top_code > 0 else "FAIL",
+        }
+
+    status_counts = Counter(int(s["http_code"]) for s in ok_samples)
+    modal_status = status_counts.most_common(1)[0][0]
+
+    cf_count = sum(1 for s in ok_samples if s.get("cf_challenge"))
+    is_cf = cf_count > 0
+    status_note = "cf_challenge" if is_cf else ""
+
+    if samples_ok == total:
+        http_display = f"{modal_status} (CF)" if is_cf else f"{modal_status}"
+    else:
+        http_display = (
+            f"{modal_status} (CF {samples_ok}/{total})"
+            if is_cf
+            else f"{modal_status} ({samples_ok}/{total})"
+        )
+
+    cold_dns_vals = [float(s["cold_dns_ms"]) for s in ok_samples]
+    cold_tcp_vals = [float(s["cold_tcp_ms"]) for s in ok_samples]
+    cold_tls_vals = [float(s["cold_tls_ms"]) for s in ok_samples if s["cold_tls_ms"] is not None]
+    cold_ttfb_vals = [float(s["cold_ttfb_ms"]) for s in ok_samples]
+    cold_total_vals = [float(s["cold_total_ms"]) for s in ok_samples]
+
+    warm_samples = [s for s in ok_samples if s.get("warm_ok")]
+    warm_ttfb_vals = [float(s["warm_ttfb_ms"]) for s in warm_samples if s["warm_ttfb_ms"] is not None]
+    warm_total_vals = [float(s["warm_total_ms"]) for s in warm_samples if s["warm_total_ms"] is not None]
+
+    if not warm_samples:
+        reused = "-"
+    else:
+        reused_ok = sum(1 for s in warm_samples if s.get("warm_reused"))
+        if reused_ok == len(warm_samples):
+            reused = "yes"
+        elif reused_ok == 0:
+            reused = "no"
+        else:
+            reused = f"{reused_ok}/{len(warm_samples)}"
+
+    error_str = ""
+    if failed_samples:
+        error_str = str(failed_samples[0].get("error", ""))
+
+    return {
+        "timestamp_utc": timestamp_utc,
+        "route": route.label,
+        "proxy": mask_proxy_url(route.proxy),
+        "service": target.service,
+        "host": target.host,
+        "path": target.path,
+        "http_status": modal_status,
+        "status_note": status_note,
+        "samples_ok": samples_ok,
+        "samples_total": total,
+        "cold_dns_ms": _median_or_none(cold_dns_vals),
+        "cold_tcp_ms": _median_or_none(cold_tcp_vals),
+        "cold_tls_ms": _median_or_none(cold_tls_vals),
+        "cold_ttfb_ms": _median_or_none(cold_ttfb_vals),
+        "cold_total_ms": _median_or_none(cold_total_vals),
+        "warm_ttfb_ms": _median_or_none(warm_ttfb_vals),
+        "warm_total_ms": _median_or_none(warm_total_vals),
+        "reused": reused,
+        "error": error_str,
+        "_http_display": http_display,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Output formatting
+# ---------------------------------------------------------------------------
+
+
+def _fmt_ms(value: object) -> str:
+    if value is None:
+        return "-"
+    return f"{float(value):.1f}ms"
+
+
+def render_table(rows: list[dict[str, object]]) -> str:
+    headers = ["Route", "Service", "Host", "HTTP", "ColdTLS", "ColdTTFB", "WarmTTFB", "Reused"]
+    right_align = {4, 5, 6}
+
+    table_rows = [
+        [
+            str(r["route"]),
+            str(r["service"]),
+            str(r["host"]),
+            str(r["_http_display"]),
+            _fmt_ms(r["cold_tls_ms"]),
+            _fmt_ms(r["cold_ttfb_ms"]),
+            _fmt_ms(r["warm_ttfb_ms"]),
+            str(r["reused"]),
+        ]
+        for r in rows
+    ]
+
+    widths = [len(h) for h in headers]
+    for row in table_rows:
+        for idx, cell in enumerate(row):
+            widths[idx] = max(widths[idx], len(cell))
+
+    def fmt_row(cells: list[str]) -> str:
+        parts = []
+        for idx, cell in enumerate(cells):
+            if idx in right_align:
+                parts.append(cell.rjust(widths[idx]))
+            else:
+                parts.append(cell.ljust(widths[idx]))
+        return "  ".join(parts).rstrip()
+
+    lines = [
+        fmt_row(headers),
+        "  ".join("-" * w for w in widths),
+        *(fmt_row(row) for row in table_rows),
+    ]
+
+    notes: list[str] = []
+    if any(r.get("status_note") == "cf_challenge" for r in rows):
+        notes.append(
+            "Note: (CF) indicates a Cloudflare challenge (cf-mitigated: challenge); "
+            "plain curl often hits this even on working proxies."
+        )
+    if any(r.get("proxy") == "system" for r in rows):
+        notes.append(
+            "Note: System (TUN/Direct) skips explicit proxy flags; with Clash Verge TUN active, "
+            "curl routes via MATCH,PROXY rather than directly."
+        )
+    if notes:
+        lines.append("")
+        lines.extend(notes)
+
+    return "\n".join(lines)
+
+
+def write_csv(rows: list[dict[str, object]], csv_path: Path, append: bool) -> None:
+    if csv_path.parent and str(csv_path.parent) not in {"", "."}:
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+    need_header = not append or not csv_path.exists() or csv_path.stat().st_size == 0
+    mode = "a" if append else "w"
+    with csv_path.open(mode, encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=CSV_FIELDNAMES)
+        if need_header:
+            writer.writeheader()
+        for row in rows:
+            out: dict[str, object] = {}
+            for key in CSV_FIELDNAMES:
+                val = row.get(key)
+                if val is None:
+                    out[key] = ""
+                elif isinstance(val, float):
+                    out[key] = f"{val:.1f}"
+                else:
+                    out[key] = val
+            writer.writerow(out)
+
+
+def print_targets() -> None:
+    for preset, targets in TARGET_PRESETS.items():
+        print(f"{preset}:")
+        for target in targets:
+            suffix = f"  ({target.note})" if target.note else ""
+            print(f"  - [{target.service}] {target.url}{suffix}")
+        print()
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="clash-ai-bench",
+        description=(
+            "Measure cold-start TLS handshake and warm keep-alive TTFB against "
+            "Antigravity and Claude Desktop/Code endpoints across local proxies."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  clash-ai-bench\n"
+            "  clash-ai-bench -t claude --runs 5\n"
+            "  clash-ai-bench -t claude-full -p \"Clash=http://127.0.0.1:7897\"\n"
+            "  clash-ai-bench -p \"S1=socks5h://127.0.0.1:1080\" -p \"S2=socks5h://127.0.0.1:10808\"\n"
+            "  clash-ai-bench -u https://api.anthropic.com/v1/messages --include-system\n"
+            "  clash-ai-bench --runs 5 --csv results.csv --append\n"
+        ),
+    )
+    parser.add_argument(
+        "-t",
+        "--target",
+        action="append",
+        metavar="PRESET",
+        help=(
+            "Target preset(s): all (default: antigravity + claude), antigravity, "
+            "claude, claude-full. Repeatable or comma-separated."
+        ),
+    )
+    parser.add_argument(
+        "-u",
+        "--url",
+        action="append",
+        metavar="URL",
+        help=(
+            "Custom http:// or https:// URL to probe (repeatable). "
+            "If given without --target, probes only custom URLs."
+        ),
+    )
+    parser.add_argument(
+        "-p",
+        "--proxy",
+        action="append",
+        metavar="[LABEL=]URL",
+        help=(
+            "Proxy route to test, e.g. 'Clash=http://127.0.0.1:7897', "
+            "'socks5h://127.0.0.1:10808', or 'system'. Repeatable."
+        ),
+    )
+    parser.add_argument(
+        "--include-system",
+        "--include-direct",
+        dest="include_system",
+        action="store_true",
+        help=(
+            "Also probe without an explicit proxy (--noproxy '*'). "
+            "With Clash Verge TUN active, curl follows MATCH,PROXY."
+        ),
+    )
+    parser.add_argument(
+        "-r",
+        "--runs",
+        type=int,
+        default=DEFAULT_RUNS,
+        help=f"Cold+warm probe pairs per route/target (default: {DEFAULT_RUNS}).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        help=f"Max duration per curl invocation in seconds (default: {DEFAULT_TIMEOUT:g}).",
+    )
+    parser.add_argument(
+        "--csv",
+        type=Path,
+        metavar="PATH",
+        help="Write aggregated results to a CSV file.",
+    )
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help="Append rows to --csv (writing header only if file is new/empty).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit aggregated results as JSON to stdout instead of a table.",
+    )
+    parser.add_argument(
+        "--list-targets",
+        action="store_true",
+        help="List built-in target presets and exit.",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress progress messages on stderr.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.list_targets:
+        print_targets()
+        return 0
+
+    if args.runs < 1:
+        parser.error("--runs must be >= 1")
+    if args.timeout <= 0:
+        parser.error("--timeout must be > 0")
+    if args.append and not args.csv:
+        parser.error("--append requires --csv PATH")
+
+    if shutil.which("curl") is None:
+        eprint("Error: 'curl' was not found on PATH.")
+        return 2
+
+    try:
+        targets = resolve_targets(args.target, args.url)
+    except ValueError as exc:
+        eprint(f"Error: {exc}")
+        return 2
+
+    try:
+        routes, checked = discover_routes(args.proxy, args.include_system)
+    except ValueError as exc:
+        eprint(f"Error: {exc}")
+        return 2
+
+    if not routes:
+        eprint("Error: No local proxy ports detected and no --proxy route was specified.")
+        if checked:
+            eprint("Checked local ports: " + ", ".join(checked))
+        eprint("Examples:")
+        eprint('  clash-ai-bench --proxy "Clash=http://127.0.0.1:7897"')
+        eprint("  clash-ai-bench --include-system")
+        return 2
+
+    timestamp_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pairs = [(route, target) for route in routes for target in targets]
+    total_pairs = len(pairs)
+    rows: list[dict[str, object]] = []
+
+    for idx, (route, target) in enumerate(pairs, start=1):
+        if not args.quiet:
+            eprint(f"[{idx}/{total_pairs}] {route.label} -> {target.host}{target.path} ({args.runs} run(s))...")
+        samples = [run_probe(route, target, args.timeout) for _ in range(args.runs)]
+        rows.append(aggregate_results(route, target, samples, timestamp_utc))
+
+    if args.csv:
+        try:
+            write_csv(rows, args.csv.expanduser(), args.append)
+        except OSError as exc:
+            eprint(f"Error: Failed to write CSV '{args.csv}': {exc}")
+            return 2
+
+    if args.json:
+        json_rows = [{k: row.get(k) for k in CSV_FIELDNAMES} for row in rows]
+        print(json.dumps(json_rows, indent=2))
+    else:
+        print(render_table(rows))
+
+    any_total_failure = any(int(row["samples_ok"]) == 0 for row in rows)
+    return 1 if any_total_failure else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
